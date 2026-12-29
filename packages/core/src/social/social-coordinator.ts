@@ -15,7 +15,9 @@ import type {
   CardActionEvent,
   ChannelAdapter,
   ChannelType,
+  ConversationKind,
   GroupOverrideConfig,
+  MemoryChannel,
   MemoryScopeKind,
   SocialPolicyConfig,
   ToolOrigin,
@@ -157,10 +159,27 @@ export class SocialCoordinator {
     return list;
   }
 
-  private resolveMemoryScope(conversationId: string, origin: string): { scopeKind: MemoryScopeKind; scopeId: string } {
-    if (origin === 'group') return { scopeKind: 'group', scopeId: conversationId };
-    if (origin === 'owner-direct') return { scopeKind: 'user', scopeId: conversationId };
-    return { scopeKind: 'global', scopeId: 'global' };
+  private resolveMemoryScope(
+    channel: ChannelType,
+    conversationKind: ConversationKind,
+    conversationId: string,
+    senderId: string,
+  ): { channel: MemoryChannel; scopeKind: MemoryScopeKind; scopeId: string } {
+    if (conversationKind === 'group') {
+      return {
+        channel,
+        scopeKind: 'group',
+        scopeId: String(conversationId || '').replace(/^group:/, '').trim() || 'default',
+      };
+    }
+    if (conversationKind === 'direct') {
+      return {
+        channel,
+        scopeKind: 'user',
+        scopeId: String(senderId || '').trim() || String(conversationId || '').replace(/^private:/, '').trim() || 'default',
+      };
+    }
+    return { channel: 'global', scopeKind: 'global', scopeId: 'global' };
   }
 
   async sendAckIfSlow(runId: string, channel: ChannelType, conversationId: string, hint?: string): Promise<void> {
@@ -185,9 +204,12 @@ export class SocialCoordinator {
     const record = canonicalToSocialRecord(msg);
     const history = this.pushHistory(convKey, record);
 
-    // 长期记忆命中则单向隔离不写入短期新话题池
-    const scope = this.resolveMemoryScope(msg.conversationId, msg.conversationKind === 'group' ? 'group' : 'owner-direct');
-    const matchedMemories = this.memoryLearner.retrieve(scope.scopeKind, scope.scopeId, [record.text], { limit: 3 });
+    // 长期记忆命中则单向隔离不写入短期新话题池（按平台 + 作用域类型 + 对象ID 严格隔离）
+    const scope = this.resolveMemoryScope(msg.channel, msg.conversationKind, msg.conversationId, msg.sender.id);
+    const matchedMemories = this.memoryLearner.retrieve(scope.scopeKind, scope.scopeId, [record.text], {
+      channel: scope.channel,
+      limit: 3,
+    });
     const topicRes = this.topicCache.ingest(convKey, record, this.now(), {
       matchedMemory: matchedMemories.length > 0,
     });
@@ -414,7 +436,9 @@ export class SocialCoordinator {
       }
     });
 
-    const memoryTools = createMemoryTools(this.store, (cid, orig) => this.resolveMemoryScope(cid, orig));
+    const memoryTools = createMemoryTools(this.store, (ctx) =>
+      this.resolveMemoryScope(ctx.channel, ctx.origin === 'group' ? 'group' : 'direct', ctx.conversationId, ctx.senderId),
+    );
     const candidateTools = [...this.getTools(), ...memoryTools, sendTool];
     const selectedTools = PromptAssembler.selectToolsByIntent({
       text: record.text,
@@ -483,10 +507,10 @@ export class SocialCoordinator {
     }
 
     // 只读异步沉淀已达热度的新话题簇到长期记忆（不影响主响应）
-    const scope = this.resolveMemoryScope(msg.conversationId, origin);
+    const scope = this.resolveMemoryScope(msg.channel, msg.conversationKind, msg.conversationId, msg.sender.id);
     const ready = this.topicCache.exportReadyClusters(convKey, this.now(), { minMessages: 3 });
     if (ready.length > 0) {
-      await this.memoryLearner.consumeClusters(scope.scopeKind, scope.scopeId, ready);
+      await this.memoryLearner.consumeClusters(scope.scopeKind, scope.scopeId, ready, scope.channel);
     }
 
     return outcome;

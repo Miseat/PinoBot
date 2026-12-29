@@ -214,9 +214,11 @@ export interface ChannelAdapter {
 }
 
 export type MemoryScopeKind = 'global' | 'group' | 'user';
+export type MemoryChannel = ChannelType | 'global';
 
 export interface MemoryRecord {
   id: number;
+  channel: MemoryChannel;
   scopeKind: MemoryScopeKind;
   scopeId: string;
   category: string;

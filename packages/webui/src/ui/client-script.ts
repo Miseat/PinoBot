@@ -342,24 +342,51 @@ async function removeGroupOverride(idx) {
   renderGroupOverrides();
 }
 
+function fmtChannelLabel(ch) {
+  if (ch === 'qq-onebot') return 'QQ';
+  if (ch === 'dingtalk') return '钉钉';
+  if (ch === 'feishu') return '飞书';
+  if (ch === 'local-webui') return '本机';
+  return '全局';
+}
+function syncMemScopeDefaults() {
+  const kind = document.getElementById('memScopeKind').value;
+  if (kind === 'global') {
+    document.getElementById('memChannel').value = 'global';
+    document.getElementById('memScopeId').value = 'global';
+  } else if (document.getElementById('memChannel').value === 'global') {
+    document.getElementById('memChannel').value = 'qq-onebot';
+    if (document.getElementById('memScopeId').value === 'global') document.getElementById('memScopeId').value = '';
+  }
+}
 async function loadMemories() {
+  const channel = document.getElementById('memFilterChannel').value;
   const scope = document.getElementById('memFilterScope').value;
   const q = document.getElementById('memSearch').value.trim();
   const params = new URLSearchParams();
+  if (channel) params.set('channel', channel);
   if (scope) params.set('scopeKind', scope);
   if (q) params.set('q', q);
   const res = await api('/api/memories?' + params.toString());
   document.getElementById('memTotalLabel').textContent = '共 ' + (res.total ?? (res.memories || []).length) + ' 条';
   document.getElementById('memoriesBody').innerHTML = (res.memories || []).map((m) =>
-    '<tr><td class="mono">' + escapeHtml(m.scopeKind + ':' + m.scopeId) + '</td><td>' + escapeHtml(m.category) + '</td><td>' + escapeHtml(m.content) + '</td><td>' + fmtTime(m.updatedAt) + '</td><td><button class="btn danger sm" onclick="delMemory(' + m.id + ')">删除</button></td></tr>'
-  ).join('') || '<tr><td colspan="5" class="muted">暂无匹配记忆</td></tr>';
+    '<tr><td><span class="badge ' + (m.channel === 'global' ? 'info' : '') + '">' + escapeHtml(fmtChannelLabel(m.channel)) + '</span></td>'
+    + '<td class="mono">' + escapeHtml(m.scopeKind + ':' + m.scopeId) + '</td>'
+    + '<td>' + escapeHtml(m.category) + '</td>'
+    + '<td>' + escapeHtml(m.content) + '</td>'
+    + '<td>' + fmtTime(m.updatedAt) + '</td>'
+    + '<td><button class="btn danger sm" onclick="delMemory(' + m.id + ')">删除</button></td></tr>'
+  ).join('') || '<tr><td colspan="6" class="muted">暂无匹配记忆</td></tr>';
 }
 async function addMemory() {
   const content = document.getElementById('memContent').value.trim();
   if (!content) return;
+  const scopeKind = document.getElementById('memScopeKind').value;
+  const channel = scopeKind === 'global' ? 'global' : document.getElementById('memChannel').value;
   await api('/api/memories', { method: 'POST', body: JSON.stringify({
-    scopeKind: document.getElementById('memScopeKind').value,
-    scopeId: document.getElementById('memScopeId').value.trim() || 'global',
+    channel,
+    scopeKind,
+    scopeId: scopeKind === 'global' ? 'global' : (document.getElementById('memScopeId').value.trim() || 'default'),
     category: document.getElementById('memCategory').value.trim() || 'preference',
     content,
   }) });
@@ -523,7 +550,9 @@ function exportMonitor(format) {
 }
 
 async function loadRuns() {
-  const res = await api('/api/runs');
+  const ch = document.getElementById('traceChannel')?.value || '';
+  const url = ch ? '/api/runs?channel=' + encodeURIComponent(ch) : '/api/runs';
+  const res = await api(url);
   document.getElementById('runsList').innerHTML = (res.runs || []).map((r) => '<div class="run-item" onclick="loadRunDetail(\\'' + r.runId + '\\')"><div class="row" style="justify-content:space-between;"><strong class="mono">' + escapeHtml(r.runId) + '</strong><span class="badge">' + escapeHtml(r.status) + '</span></div><div class="muted">' + escapeHtml(r.channel + ' / ' + r.origin) + ' · ' + r.round + ' 轮 · ' + fmtTime(r.startedAt) + '</div></div>').join('') || '<div class="muted">暂无运行记录</div>';
 }
 async function loadRunDetail(runId) {

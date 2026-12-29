@@ -7,7 +7,7 @@
  */
 
 import type { PinoSqliteStore } from '../db/sqlite-store';
-import type { AgentTool, MemoryRecord, MemoryScopeKind } from '../types';
+import type { AgentTool, ChannelType, MemoryChannel, MemoryRecord, MemoryScopeKind } from '../types';
 import type { SocialChatRecord } from './social-record';
 
 const CJK_RE = /[\u4e00-\u9fa5]/;
@@ -111,9 +111,21 @@ export class MemoryLearner {
     this.now = options.now || (() => Date.now());
   }
 
-  retrieve(scopeKind: MemoryScopeKind, scopeId: string, queryTexts: string[], opts?: SelectMemoryOptions): MemoryRecord[] {
-    const scoped = this.store.listMemories({ scopeKind, scopeId, limit: 200 });
-    const globals = scopeKind === 'global' ? [] : this.store.listMemories({ scopeKind: 'global', limit: 100 });
+  retrieve(
+    scopeKind: MemoryScopeKind,
+    scopeId: string,
+    queryTexts: string[],
+    opts?: SelectMemoryOptions & { channel?: MemoryChannel },
+  ): MemoryRecord[] {
+    const scoped = this.store.listMemories({
+      channel: opts?.channel,
+      scopeKind,
+      scopeId,
+      limit: 200,
+    });
+    const globals = scopeKind === 'global'
+      ? []
+      : this.store.listMemories({ scopeKind: 'global', limit: 100 });
     return selectRelevantMemories([...scoped, ...globals], queryTexts, opts);
   }
 
@@ -121,6 +133,7 @@ export class MemoryLearner {
     scopeKind: MemoryScopeKind,
     scopeId: string,
     clusters: ReadyCluster[],
+    channel?: MemoryChannel,
   ): Promise<MemoryRecord[]> {
     const saved: MemoryRecord[] = [];
     for (const cluster of clusters) {
@@ -142,6 +155,7 @@ export class MemoryLearner {
       }
       for (const content of facts) {
         saved.push(this.store.upsertMemory({
+          channel,
           scopeKind,
           scopeId,
           category: 'topic-summary',
@@ -157,11 +171,15 @@ export class MemoryLearner {
 
 export function createMemoryTools(
   store: PinoSqliteStore,
-  resolveScope: (conversationId: string, origin: string) => { scopeKind: MemoryScopeKind; scopeId: string },
+  resolveScope: (ctx: { channel: ChannelType; conversationId: string; senderId: string; origin: string }) => {
+    channel: MemoryChannel;
+    scopeKind: MemoryScopeKind;
+    scopeId: string;
+  },
 ): AgentTool[] {
   const searchTool: AgentTool<{ query: string }> = {
     name: 'search_memory',
-    description: '检索当前会话与全局长期记忆中的相关事实、偏好与约定。',
+    description: '检索当前平台会话与全局长期记忆中的相关事实、偏好与约定。',
     riskLevel: 'L0_READ',
     parameters: {
       type: 'object',
@@ -171,8 +189,18 @@ export function createMemoryTools(
       required: ['query'],
     },
     async execute(args, ctx) {
-      const scope = resolveScope(ctx.conversationId, ctx.origin);
-      const scoped = store.listMemories({ scopeKind: scope.scopeKind, scopeId: scope.scopeId, limit: 200 });
+      const scope = resolveScope({
+        channel: ctx.channel,
+        conversationId: ctx.conversationId,
+        senderId: ctx.senderId,
+        origin: ctx.origin,
+      });
+      const scoped = store.listMemories({
+        channel: scope.channel,
+        scopeKind: scope.scopeKind,
+        scopeId: scope.scopeId,
+        limit: 200,
+      });
       const globals = store.listMemories({ scopeKind: 'global', limit: 100 });
       const hits = selectRelevantMemories([...scoped, ...globals], [String(args.query || '')], {
         limit: 6,
@@ -184,6 +212,7 @@ export function createMemoryTools(
         count: hits.length,
         memories: hits.map((m) => ({
           id: m.id,
+          channel: m.channel,
           scope: `${m.scopeKind}:${m.scopeId}`,
           category: m.category,
           content: m.content,
@@ -194,14 +223,14 @@ export function createMemoryTools(
 
   const saveTool: AgentTool<{ content: string; category?: string; global?: boolean }> = {
     name: 'save_memory',
-    description: '将用户明确要求记住的长期事实、偏好或约定写入长期记忆库（SQLite 去重持久化）。',
+    description: '将用户明确要求记住的长期事实、偏好或约定写入长期记忆库（SQLite 按平台+作用域去重持久化）。',
     riskLevel: 'L1_WRITE_REVERSIBLE',
     parameters: {
       type: 'object',
       properties: {
         content: { type: 'string', description: '需要长期记住的事实内容（简洁客观）' },
         category: { type: 'string', description: '分类，如 preference / fact / convention' },
-        global: { type: 'boolean', description: '是否保存为全局记忆（默认按当前会话作用域）' },
+        global: { type: 'boolean', description: '是否保存为全局记忆（默认按当前平台与会话作用域）' },
       },
       required: ['content'],
     },
@@ -209,9 +238,15 @@ export function createMemoryTools(
       const content = String(args.content || '').trim();
       if (!content) return JSON.stringify({ ok: false, error: '记忆内容不能为空' });
       const scope = args.global && ctx.senderRole === 'owner'
-        ? { scopeKind: 'global' as MemoryScopeKind, scopeId: 'global' }
-        : resolveScope(ctx.conversationId, ctx.origin);
+        ? { channel: 'global' as MemoryChannel, scopeKind: 'global' as MemoryScopeKind, scopeId: 'global' }
+        : resolveScope({
+            channel: ctx.channel,
+            conversationId: ctx.conversationId,
+            senderId: ctx.senderId,
+            origin: ctx.origin,
+          });
       const saved = store.upsertMemory({
+        channel: scope.channel,
         scopeKind: scope.scopeKind,
         scopeId: scope.scopeId,
         category: String(args.category || 'fact'),
@@ -221,6 +256,7 @@ export function createMemoryTools(
       return JSON.stringify({
         ok: true,
         id: saved.id,
+        channel: saved.channel,
         scope: `${saved.scopeKind}:${saved.scopeId}`,
         content: saved.content,
       });

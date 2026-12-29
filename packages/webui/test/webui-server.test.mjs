@@ -289,6 +289,27 @@ test('WebUI v0.5.0: 监控统计/CSV导出、分群覆盖规则与实时日志�
     const logs = await (await fetch(`${env.baseUrl}/api/logs?level=info&limit=50`)).json();
     assert.equal(logs.ok, true);
     assert.ok(logs.logs.length >= 1);
+
+    // 验证记忆库按平台写入与筛选
+    await fetch(`${env.baseUrl}/api/memories`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'qq-onebot', scopeKind: 'group', scopeId: '10086', category: 'fact', content: 'QQ测试记忆' }),
+    });
+    await fetch(`${env.baseUrl}/api/memories`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'dingtalk', scopeKind: 'group', scopeId: '10086', category: 'fact', content: '钉钉测试记忆' }),
+    });
+    const qqMems = await (await fetch(`${env.baseUrl}/api/memories?channel=qq-onebot`)).json();
+    assert.equal(qqMems.total, 1);
+    assert.equal(qqMems.memories[0].channel, 'qq-onebot');
+    assert.equal(qqMems.memories[0].content, 'QQ测试记忆');
+
+    // 验证 Trace 运行记录按平台筛选
+    const qqRuns = await (await fetch(`${env.baseUrl}/api/runs?channel=qq-onebot`)).json();
+    assert.equal(qqRuns.runs.length, 1);
+    assert.equal(qqRuns.runs[0].channel, 'qq-onebot');
   } finally {
     await env.close();
   }

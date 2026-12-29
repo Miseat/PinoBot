@@ -244,27 +244,42 @@ export const WEBUI_SECTIONS_HTML = `
           <span class="muted" id="memTotalLabel">共 0 条</span>
         </div>
         <div class="row" style="margin-bottom:10px;">
+          <select id="memFilterChannel" onchange="loadMemories()">
+            <option value="">全部平台</option>
+            <option value="global">全局（global）</option>
+            <option value="qq-onebot">QQ（qq-onebot）</option>
+            <option value="dingtalk">钉钉（dingtalk）</option>
+            <option value="feishu">飞书（feishu）</option>
+            <option value="local-webui">本机（local-webui）</option>
+          </select>
           <select id="memFilterScope" onchange="loadMemories()">
             <option value="">全部作用域</option>
             <option value="global">全局（global）</option>
             <option value="group">群聊（group）</option>
             <option value="user">用户（user）</option>
           </select>
-          <input id="memSearch" style="flex:1;min-width:160px;" placeholder="搜索内容、分类或作用域..." onkeydown="if(event.key==='Enter')loadMemories()" />
+          <input id="memSearch" style="flex:1;min-width:160px;" placeholder="搜索内容、分类、平台或对象ID..." onkeydown="if(event.key==='Enter')loadMemories()" />
           <button class="btn sm" onclick="loadMemories()">搜索</button>
         </div>
         <div class="row" style="margin-bottom:12px;">
-          <select id="memScopeKind">
+          <select id="memChannel">
+            <option value="global">global</option>
+            <option value="qq-onebot">qq-onebot</option>
+            <option value="dingtalk">dingtalk</option>
+            <option value="feishu">feishu</option>
+            <option value="local-webui">local-webui</option>
+          </select>
+          <select id="memScopeKind" onchange="syncMemScopeDefaults()">
             <option value="global">global</option>
             <option value="group">group</option>
             <option value="user">user</option>
           </select>
-          <input id="memScopeId" style="width:150px;" value="global" placeholder="scopeId" />
+          <input id="memScopeId" style="width:150px;" value="global" placeholder="群号或用户ID" />
           <input id="memCategory" style="width:120px;" value="preference" placeholder="分类" />
           <input id="memContent" style="flex:1;min-width:200px;" placeholder="新增一条长期记忆，例如：主人偏好简洁中文总结" />
           <button class="btn primary sm" onclick="addMemory()">添加记忆</button>
         </div>
-        <table><thead><tr><th>作用域</th><th>分类</th><th>内容</th><th>更新时间</th><th>操作</th></tr></thead><tbody id="memoriesBody"></tbody></table>
+        <table><thead><tr><th>平台</th><th>作用域 / 对象</th><th>分类</th><th>内容</th><th>更新时间</th><th>操作</th></tr></thead><tbody id="memoriesBody"></tbody></table>
       </div>
     </section>
 
@@ -414,9 +429,18 @@ export const WEBUI_SECTIONS_HTML = `
     <section id="tab-trace" class="tab">
       <div class="trace-split">
         <div class="card" style="margin:0;">
-          <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <div class="row" style="justify-content:space-between;margin-bottom:10px;gap:6px;">
             <h2 style="margin:0;">运行记录</h2>
-            <button class="btn sm" onclick="loadRuns()">刷新</button>
+            <div class="row" style="gap:6px;">
+              <select id="traceChannel" onchange="loadRuns()">
+                <option value="">全部平台</option>
+                <option value="local-webui">local-webui</option>
+                <option value="qq-onebot">qq-onebot</option>
+                <option value="dingtalk">dingtalk</option>
+                <option value="feishu">feishu</option>
+              </select>
+              <button class="btn sm" onclick="loadRuns()">刷新</button>
+            </div>
           </div>
           <div id="runsList"></div>
         </div>

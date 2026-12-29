@@ -379,8 +379,9 @@ test('SocialCoordinator 分群覆盖与 PinoSqliteStore 监控聚合', async () 
   assert.ok(capturedSystems[0].includes('VIP群专属简洁语气'));
 
   // 监控聚合 + 记忆搜索
-  store.upsertMemory({ scopeKind: 'group', scopeId: 'group:vip', category: 'rule', content: 'VIP群周五发周报' });
-  assert.equal(store.countMemories({ query: '周报' }), 1);
+  store.upsertMemory({ channel: 'qq-onebot', scopeKind: 'group', scopeId: 'vip', category: 'rule', content: 'VIP群周五发周报' });
+  assert.equal(store.countMemories({ channel: 'qq-onebot', query: '周报' }), 1);
+  assert.equal(store.countMemories({ channel: 'dingtalk', query: '周报' }), 0);
   const summary = store.getMonitorSummary();
   assert.equal(summary.totalRuns, 1);
   assert.equal(summary.completedRuns, 1);
@@ -388,4 +389,104 @@ test('SocialCoordinator 分群覆盖与 PinoSqliteStore 监控聚合', async () 
 
   coordinator.dispose();
   store.close();
+});
+
+test('记忆作用域按 channel + scopeKind + scopeId 严格隔离，且旧库无 channel 列可幂等迁移', async () => {
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { DatabaseSync } = await import('node:sqlite');
+
+  // 1) 造一个旧版无 channel 列的 SQLite 文件并验证打开时自动幂等迁移
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pinobot-mem-mig-'));
+  const dbPath = path.join(dir, 'legacy.sqlite');
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    CREATE TABLE memories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      scope_kind TEXT NOT NULL,
+      scope_id TEXT NOT NULL,
+      category TEXT NOT NULL,
+      content TEXT NOT NULL,
+      source_ref TEXT,
+      content_hash TEXT NOT NULL UNIQUE,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    INSERT INTO memories (scope_kind, scope_id, category, content, content_hash, created_at, updated_at)
+    VALUES ('global', 'global', 'fact', '旧版全局记忆内容测试', 'legacy_hash_1', 1, 1);
+  `);
+  legacyDb.close();
+
+  const store = new PinoSqliteStore(dbPath);
+  try {
+    const migrated = store.listMemories();
+    assert.equal(migrated.length, 1);
+    assert.equal(migrated[0].channel, 'global');
+
+    // 2) 同群号在 qq-onebot 与 dingtalk 严格隔离，同内容也可共存不冲突
+    store.upsertMemory({ channel: 'qq-onebot', scopeKind: 'group', scopeId: '10086', category: 'fact', content: '本群每周五开游戏黑车' });
+    store.upsertMemory({ channel: 'dingtalk', scopeKind: 'group', scopeId: '10086', category: 'fact', content: '本群每周五开需求评审' });
+    store.upsertMemory({ channel: 'qq-onebot', scopeKind: 'user', scopeId: '20002', category: 'fact', content: '私聊里喜欢喝冰美式' });
+
+    const learner = new MemoryLearner({ store });
+    const qqGroupHits = learner.retrieve('group', '10086', ['每周五开什么'], { channel: 'qq-onebot', minScore: 0.05 });
+    const dtGroupHits = learner.retrieve('group', '10086', ['每周五开什么'], { channel: 'dingtalk', minScore: 0.05 });
+    const qqUserHits = learner.retrieve('user', '20002', ['平时喜欢喝冰美式吗'], { channel: 'qq-onebot', minScore: 0.05 });
+    assert.ok(qqGroupHits.some((m) => m.content.includes('游戏黑车')));
+    assert.ok(!qqGroupHits.some((m) => m.content.includes('需求评审')));
+    assert.ok(dtGroupHits.some((m) => m.content.includes('需求评审')));
+    assert.ok(!dtGroupHits.some((m) => m.content.includes('游戏黑车')));
+    assert.ok(qqUserHits.some((m) => m.content.includes('冰美式')));
+
+    // 3) 非主人私聊应落入 user 作用域，且读不到他人私聊记忆
+    const seenPrompts = [];
+    const runtime = new PinoAgentRuntime({
+      store,
+      tools: [],
+      llm: async (req) => {
+        seenPrompts.push(req.user);
+        return { ok: true, text: '好的' };
+      },
+    });
+    const coordinator = new SocialCoordinator({ store, runtime });
+    await coordinator.ingest({
+      channel: 'qq-onebot',
+      conversationId: 'private:999888',
+      conversationKind: 'direct',
+      messageId: 'm_stranger',
+      sender: { id: '999888', displayName: '路人', role: 'member' },
+      text: '喜欢喝冰美式吗',
+      attachments: [],
+      mentionsBot: true,
+      mentionedUserIds: [],
+      timestamp: Date.now(),
+    });
+    assert.ok(!seenPrompts[0].includes('私聊里喜欢喝冰美式'));
+    // 直接验证非主人调用 save_memory 不会落入 global
+    const { createMemoryTools } = await import('../dist/index.js');
+    const [_, saveTool] = createMemoryTools(store, (ctx) =>
+      ctx.origin === 'group'
+        ? { channel: ctx.channel, scopeKind: 'group', scopeId: ctx.conversationId.replace(/^group:/, '') }
+        : { channel: ctx.channel, scopeKind: 'user', scopeId: ctx.senderId },
+    );
+    await saveTool.execute({ content: '路人想混进全局记忆', global: true }, {
+      runId: 'r_stranger',
+      origin: 'owner-direct',
+      channel: 'qq-onebot',
+      conversationId: 'private:999888',
+      senderId: '999888',
+      senderRole: 'member',
+      taintedByUntrustedInput: false,
+      signal: new AbortController().signal,
+      traceId: 't_1',
+    });
+    const strangerSaved = store.listMemories({ channel: 'qq-onebot', scopeKind: 'user', scopeId: '999888' });
+    assert.equal(strangerSaved.length, 1);
+    assert.equal(store.listMemories({ channel: 'global', scopeKind: 'global', query: '路人想混进' }).length, 0);
+    coordinator.dispose();
+  } finally {
+    store.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

@@ -12,6 +12,7 @@ import {
   PinoAgentRuntime,
   type ChannelType,
   type LlmCaller,
+  type MemoryChannel,
   type MemoryScopeKind,
   type MonitorQueryOptions,
   type PinoSqliteStore,
@@ -381,14 +382,15 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
         return;
       }
 
-      // 4. 长期记忆管理（支持筛选、关键词搜索与分页）
+      // 4. 长期记忆管理（支持平台/作用域筛选、关键词搜索与分页）
       if (pathname === '/api/memories' && method === 'GET') {
+        const channel = urlObj.searchParams.get('channel') || undefined;
         const scopeKind = urlObj.searchParams.get('scopeKind') || undefined;
         const query = urlObj.searchParams.get('q') || undefined;
         const limit = Math.max(1, Math.min(200, Number(urlObj.searchParams.get('limit') || 100)));
         const offset = Math.max(0, Number(urlObj.searchParams.get('offset') || 0));
-        const memories = store.listMemories({ scopeKind, query, limit, offset });
-        const total = store.countMemories({ scopeKind, query });
+        const memories = store.listMemories({ channel, scopeKind, query, limit, offset });
+        const total = store.countMemories({ channel, scopeKind, query });
         sendJson(res, 200, { ok: true, memories, total });
         return;
       }
@@ -400,9 +402,16 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
           return;
         }
         const scopeKind: MemoryScopeKind = body?.scopeKind === 'group' || body?.scopeKind === 'user' ? body.scopeKind : 'global';
+        const rawCh = String(body?.channel || '').trim();
+        const channel: MemoryChannel = scopeKind === 'global'
+          ? 'global'
+          : (rawCh === 'qq-onebot' || rawCh === 'dingtalk' || rawCh === 'feishu' || rawCh === 'local-webui' || rawCh === 'global'
+            ? rawCh
+            : 'local-webui');
         const memory = store.upsertMemory({
+          channel,
           scopeKind,
-          scopeId: String(body?.scopeId || 'global'),
+          scopeId: scopeKind === 'global' ? 'global' : String(body?.scopeId || 'default'),
           category: String(body?.category || 'fact'),
           content,
         });
@@ -655,9 +664,10 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
         return;
       }
 
-      // 13. Trace 运行列表与详情回放
+      // 13. Trace 运行列表与详情回放（支持按平台筛选）
       if (pathname === '/api/runs' && method === 'GET') {
-        sendJson(res, 200, { ok: true, runs: store.listRuns(60) });
+        const channel = urlObj.searchParams.get('channel') || undefined;
+        sendJson(res, 200, { ok: true, runs: store.listRuns(60, channel) });
         return;
       }
       const runDetailMatch = /^\/api\/runs\/([^/]+)$/.exec(pathname);

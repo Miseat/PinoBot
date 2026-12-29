@@ -14,6 +14,7 @@ import type {
   ApprovalTicket,
   ApprovalTicketStatus,
   FileSnapshot,
+  MemoryChannel,
   MemoryRecord,
   MemoryScopeKind,
   MonitorChannelStat,
@@ -172,6 +173,7 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
 
 CREATE TABLE IF NOT EXISTS memories (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel         TEXT NOT NULL DEFAULT 'global',
   scope_kind      TEXT NOT NULL,
   scope_id        TEXT NOT NULL,
   category        TEXT NOT NULL,
@@ -225,6 +227,16 @@ export class PinoSqliteStore {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SCHEMA_SQL);
+    this.migrateSchema();
+  }
+
+  private migrateSchema(): void {
+    const cols = this.db.prepare(`PRAGMA table_info(memories)`).all();
+    const hasChannel = cols.some((c: any) => String(c.name) === 'channel');
+    if (!hasChannel) {
+      this.db.exec(`ALTER TABLE memories ADD COLUMN channel TEXT NOT NULL DEFAULT 'global';`);
+    }
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(channel, scope_kind, scope_id);`);
   }
 
   close(): void {
@@ -302,8 +314,12 @@ export class PinoSqliteStore {
     return this.mapRunRow(row);
   }
 
-  listRuns(limit = 50): StoredRunRow[] {
-    const rows = this.db.prepare(`SELECT * FROM agent_runs ORDER BY started_at DESC LIMIT ?`).all(Math.max(1, limit));
+  listRuns(limit = 50, channel?: string): StoredRunRow[] {
+    const max = Math.max(1, limit);
+    const ch = String(channel || '').trim();
+    const rows = ch
+      ? this.db.prepare(`SELECT * FROM agent_runs WHERE channel = ? ORDER BY started_at DESC LIMIT ?`).all(ch, max)
+      : this.db.prepare(`SELECT * FROM agent_runs ORDER BY started_at DESC LIMIT ?`).all(max);
     return rows.map((r) => this.mapRunRow(r));
   }
 
@@ -658,6 +674,7 @@ export class PinoSqliteStore {
   // ==================== Memories ====================
 
   upsertMemory(input: {
+    channel?: MemoryChannel;
     scopeKind: MemoryScopeKind;
     scopeId: string;
     category: string;
@@ -666,33 +683,40 @@ export class PinoSqliteStore {
     now?: number;
   }): MemoryRecord {
     const scopeKind = input.scopeKind;
+    const channel: MemoryChannel = input.channel
+      ? input.channel
+      : (scopeKind === 'global' ? 'global' : 'local-webui');
     const scopeId = String(input.scopeId || 'default').trim() || 'default';
     const category = String(input.category || 'fact').trim() || 'fact';
     const content = String(input.content || '').trim();
     const now = input.now ?? Date.now();
     const contentHash = crypto
       .createHash('sha256')
-      .update(`${scopeKind}:${scopeId}:${content}`)
+      .update(`${channel}:${scopeKind}:${scopeId}:${content}`)
       .digest('hex');
 
     this.db.prepare(`
-      INSERT INTO memories (scope_kind, scope_id, category, content, source_ref, content_hash, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO memories (channel, scope_kind, scope_id, category, content, source_ref, content_hash, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(content_hash) DO UPDATE SET
         category = excluded.category,
         source_ref = COALESCE(excluded.source_ref, memories.source_ref),
         updated_at = excluded.updated_at
-    `).run(scopeKind, scopeId, category, content, input.sourceRef ?? null, contentHash, now, now);
+    `).run(channel, scopeKind, scopeId, category, content, input.sourceRef ?? null, contentHash, now, now);
 
     const row = this.db.prepare(`SELECT * FROM memories WHERE content_hash = ?`).get(contentHash);
     return this.mapMemoryRow(row);
   }
 
-  listMemories(filter?: { scopeKind?: string; scopeId?: string; query?: string; limit?: number; offset?: number }): MemoryRecord[] {
+  listMemories(filter?: { channel?: string; scopeKind?: string; scopeId?: string; query?: string; limit?: number; offset?: number }): MemoryRecord[] {
     const limit = Math.max(1, Math.min(500, filter?.limit ?? 100));
     const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
     const where: string[] = [];
     const params: any[] = [];
+    if (filter?.channel) {
+      where.push('channel = ?');
+      params.push(filter.channel);
+    }
     if (filter?.scopeKind) {
       where.push('scope_kind = ?');
       params.push(filter.scopeKind);
@@ -703,8 +727,8 @@ export class PinoSqliteStore {
     }
     if (filter?.query && filter.query.trim()) {
       const q = `%${filter.query.trim()}%`;
-      where.push('(content LIKE ? OR category LIKE ? OR scope_id LIKE ?)');
-      params.push(q, q, q);
+      where.push('(content LIKE ? OR category LIKE ? OR scope_id LIKE ? OR channel LIKE ?)');
+      params.push(q, q, q, q);
     }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const rows = this.db
@@ -713,9 +737,13 @@ export class PinoSqliteStore {
     return rows.map((r) => this.mapMemoryRow(r));
   }
 
-  countMemories(filter?: { scopeKind?: string; scopeId?: string; query?: string }): number {
+  countMemories(filter?: { channel?: string; scopeKind?: string; scopeId?: string; query?: string }): number {
     const where: string[] = [];
     const params: any[] = [];
+    if (filter?.channel) {
+      where.push('channel = ?');
+      params.push(filter.channel);
+    }
     if (filter?.scopeKind) {
       where.push('scope_kind = ?');
       params.push(filter.scopeKind);
@@ -726,8 +754,8 @@ export class PinoSqliteStore {
     }
     if (filter?.query && filter.query.trim()) {
       const q = `%${filter.query.trim()}%`;
-      where.push('(content LIKE ? OR category LIKE ? OR scope_id LIKE ?)');
-      params.push(q, q, q);
+      where.push('(content LIKE ? OR category LIKE ? OR scope_id LIKE ? OR channel LIKE ?)');
+      params.push(q, q, q, q);
     }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const row = this.db
@@ -972,6 +1000,7 @@ export class PinoSqliteStore {
   private mapMemoryRow(row: any): MemoryRecord {
     return {
       id: Number(row.id),
+      channel: String(row.channel || 'global') as MemoryChannel,
       scopeKind: String(row.scope_kind) as MemoryScopeKind,
       scopeId: String(row.scope_id),
       category: String(row.category),
