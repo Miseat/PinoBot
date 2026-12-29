@@ -74,6 +74,85 @@ export interface ReplyDeliveryResult {
   error?: string;
 }
 
+export interface ReplyDeliveryPort {
+  send(req: ReplyDeliveryRequest): Promise<ReplyDeliveryResult>;
+}
+
+export interface ChannelCapabilities {
+  supportsQuote: boolean;
+  supportsMention: boolean;
+  supportsReaction: boolean;
+  supportsInteractiveCard: boolean;
+  supportsFileUpload: boolean;
+  supportsStreamingEdit: boolean;
+  maxTextLength: number;
+}
+
+export interface ApprovalCardPayload {
+  ticketId: string;
+  title: string;
+  summary: string;
+  diffPreview?: string;
+  riskLevel: ToolRiskLevel;
+  expiresAt: number;
+}
+
+export interface ChannelAdapter {
+  readonly channel: ChannelType;
+  readonly capabilities: ChannelCapabilities;
+  start(onEvent: (event: CanonicalEvent) => void): Promise<void>;
+  stop(): Promise<void>;
+  sendMessage(req: ReplyDeliveryRequest): Promise<ReplyDeliveryResult>;
+  sendApprovalCard(
+    conversationId: string,
+    payload: ApprovalCardPayload,
+  ): Promise<{ ok: boolean; channelMessageId?: string; error?: string }>;
+  updateApprovalCard(
+    channelMessageId: string,
+    state: 'approved' | 'rejected' | 'expired' | 'conflict',
+    note?: string,
+  ): Promise<void>;
+}
+
+export type MemoryScopeKind = 'global' | 'group' | 'user';
+
+export interface MemoryRecord {
+  id: number;
+  scopeKind: MemoryScopeKind;
+  scopeId: string;
+  category: string;
+  content: string;
+  sourceRef?: string;
+  contentHash: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type PluginInstallSource = 'builder' | 'market' | 'local-zip';
+
+export interface PluginStateRecord {
+  pluginId: string;
+  version: string;
+  enabled: boolean;
+  faultCount: number;
+  disabledReason?: string;
+  installedFrom: PluginInstallSource;
+  updatedAt: number;
+}
+
+export interface ScheduledTaskRecord {
+  taskId: string;
+  ownerPlugin?: string;
+  kind: 'cron' | 'once';
+  expr: string;
+  payloadJson: string;
+  status: 'active' | 'paused' | 'done' | 'failed';
+  nextRunAt?: number;
+  lastRunAt?: number;
+  lastError?: string;
+  createdAt: number;
+}
+
 export type ToolRiskLevel =
   | 'L0_READ'
   | 'L1_WRITE_REVERSIBLE'

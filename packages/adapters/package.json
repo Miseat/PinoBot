@@ -1,0 +1,15 @@
+{
+  "name": "@pinobot/adapters",
+  "version": "0.2.0",
+  "description": "PinoBot 免公网统一通道层：钉钉 Stream 长连接（首发，含 sessionWebhook 过期自动回退 OpenAPI 与互动卡片）+ 飞书 WS 长连接（次发）",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "license": "MIT",
+  "dependencies": {
+    "@pinobot/core": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
+  }
+}

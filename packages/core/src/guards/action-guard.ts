@@ -14,7 +14,8 @@ export type ActionGuardKind =
   | 'file_delete'
   | 'file_restore'
   | 'web'
-  | 'memory_save';
+  | 'memory_save'
+  | 'plugin_write';
 
 export interface UnverifiedClaimResult {
   claimed: boolean;
@@ -23,7 +24,7 @@ export interface UnverifiedClaimResult {
 }
 
 const NEGATION_RE =
-  /(?:没法|无法|不能|没能|未能|还没?|并未|并没有|没|未|不会|暂不|不|别|不要|失败|权限不足|没有权限|需要审批|等待审批|待审批|等待你?确认|请先确认|已中止|已拒绝|冲突).{0,10}(?:创建|新建|写入|修改|改好|更新|删除|删掉|删了|移入回收站|恢复|还原|回滚|搜|查|打开|保存|记入|记住)/;
+  /(?:没法|无法|不能|没能|未能|还没?|并未|并没有|没|未|不会|暂不|不|别|不要|失败|权限不足|没有权限|需要审批|等待审批|待审批|等待你?确认|请先确认|已中止|已拒绝|冲突).{0,10}(?:创建|新建|写入|修改|改好|更新|删除|删掉|删了|移入回收站|恢复|还原|回滚|搜|查|打开|保存|记入|记住|启用|安装|编写|写好)/;
 
 const FILE_DELETE_CLAIM_RE =
   /(?:已经?|已帮你?|已为你?).{0,16}(?:删除|删掉|删了|移入回收站|放进回收站|丢进回收站)|(?:文件|配置|文档).{0,8}(?:已经?|已)(?:删除|删掉|删了|移入回收站)/;
@@ -42,6 +43,9 @@ const WEB_CLAIM_RE =
 
 const MEMORY_SAVE_CLAIM_RE =
   /(?:已经?|已帮你?|已为你?)(?:记[入进下录存]|写[入进]|存[入进]|保存).{0,8}(?:记忆库?|长期记忆|档案)/;
+
+const PLUGIN_WRITE_CLAIM_RE =
+  /(?:已经?|已帮你?|已为你?).{0,14}(?:写好|编写|创建|生成|修改|更新|修复|启用|热重载|上线)(?:了|完成|成功)?.{0,10}插件/;
 
 /** 判定一条工具调用记录是否业务层真正成功（拦截 ok=true 但业务 JSON 为 `{ ok: false }` 的伪成功） */
 export function isToolTraceSucceeded(entry: ToolTraceEntry | null | undefined): boolean {
@@ -77,6 +81,7 @@ export function detectUnverifiedActionClaim(
     { kind: 'file_create', re: FILE_CREATE_CLAIM_RE, tools: ['create_file', 'patch_file'] },
     { kind: 'web', re: WEB_CLAIM_RE, tools: ['web_search', 'read_webpage'] },
     { kind: 'memory_save', re: MEMORY_SAVE_CLAIM_RE, tools: ['save_memory'] },
+    { kind: 'plugin_write', re: PLUGIN_WRITE_CLAIM_RE, tools: ['write_plugin_and_dry_run', 'activate_plugin'] },
   ];
 
   for (const item of checks) {

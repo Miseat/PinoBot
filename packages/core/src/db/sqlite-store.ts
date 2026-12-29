@@ -4,6 +4,7 @@
  * 选型收益：零 node-gyp C++ 编译依赖，规避 Win/macOS/Linux Electron 与 Docker 原生 ABI 报错。
  */
 
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type {
@@ -13,6 +14,11 @@ import type {
   ApprovalTicket,
   ApprovalTicketStatus,
   FileSnapshot,
+  MemoryRecord,
+  MemoryScopeKind,
+  PluginInstallSource,
+  PluginStateRecord,
+  ScheduledTaskRecord,
   TokenUsage,
   TrashItem,
   WorkspaceGrant,
@@ -642,5 +648,238 @@ export class PinoSqliteStore {
       expiresAt: Number(row.expires_at),
       restoredAt: row.restored_at != null ? Number(row.restored_at) : undefined,
     };
+  }
+
+  // ==================== Memories ====================
+
+  upsertMemory(input: {
+    scopeKind: MemoryScopeKind;
+    scopeId: string;
+    category: string;
+    content: string;
+    sourceRef?: string;
+    now?: number;
+  }): MemoryRecord {
+    const scopeKind = input.scopeKind;
+    const scopeId = String(input.scopeId || 'default').trim() || 'default';
+    const category = String(input.category || 'fact').trim() || 'fact';
+    const content = String(input.content || '').trim();
+    const now = input.now ?? Date.now();
+    const contentHash = crypto
+      .createHash('sha256')
+      .update(`${scopeKind}:${scopeId}:${content}`)
+      .digest('hex');
+
+    this.db.prepare(`
+      INSERT INTO memories (scope_kind, scope_id, category, content, source_ref, content_hash, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(content_hash) DO UPDATE SET
+        category = excluded.category,
+        source_ref = COALESCE(excluded.source_ref, memories.source_ref),
+        updated_at = excluded.updated_at
+    `).run(scopeKind, scopeId, category, content, input.sourceRef ?? null, contentHash, now, now);
+
+    const row = this.db.prepare(`SELECT * FROM memories WHERE content_hash = ?`).get(contentHash);
+    return this.mapMemoryRow(row);
+  }
+
+  listMemories(filter?: { scopeKind?: string; scopeId?: string; limit?: number }): MemoryRecord[] {
+    const limit = Math.max(1, filter?.limit ?? 100);
+    const where: string[] = [];
+    const params: any[] = [];
+    if (filter?.scopeKind) {
+      where.push('scope_kind = ?');
+      params.push(filter.scopeKind);
+    }
+    if (filter?.scopeId) {
+      where.push('scope_id = ?');
+      params.push(filter.scopeId);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM memories ${whereSql} ORDER BY updated_at DESC, id DESC LIMIT ?`)
+      .all(...params, limit);
+    return rows.map((r) => this.mapMemoryRow(r));
+  }
+
+  deleteMemory(id: number): boolean {
+    const res = this.db.prepare(`DELETE FROM memories WHERE id = ?`).run(id);
+    return res.changes > 0;
+  }
+
+  private mapMemoryRow(row: any): MemoryRecord {
+    return {
+      id: Number(row.id),
+      scopeKind: String(row.scope_kind) as MemoryScopeKind,
+      scopeId: String(row.scope_id),
+      category: String(row.category),
+      content: String(row.content),
+      sourceRef: row.source_ref ? String(row.source_ref) : undefined,
+      contentHash: String(row.content_hash),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  // ==================== Plugin States ====================
+
+  upsertPluginState(record: PluginStateRecord): void {
+    this.db.prepare(`
+      INSERT INTO plugin_states (plugin_id, version, enabled, fault_count, disabled_reason, installed_from, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(plugin_id) DO UPDATE SET
+        version = excluded.version,
+        enabled = excluded.enabled,
+        fault_count = excluded.fault_count,
+        disabled_reason = excluded.disabled_reason,
+        installed_from = excluded.installed_from,
+        updated_at = excluded.updated_at
+    `).run(
+      record.pluginId,
+      record.version,
+      record.enabled ? 1 : 0,
+      Math.max(0, Math.floor(record.faultCount)),
+      record.disabledReason ?? null,
+      record.installedFrom,
+      record.updatedAt,
+    );
+  }
+
+  getPluginState(pluginId: string): PluginStateRecord | null {
+    const row = this.db.prepare(`SELECT * FROM plugin_states WHERE plugin_id = ?`).get(pluginId);
+    return row ? this.mapPluginStateRow(row) : null;
+  }
+
+  listPluginStates(): PluginStateRecord[] {
+    const rows = this.db.prepare(`SELECT * FROM plugin_states ORDER BY updated_at DESC`).all();
+    return rows.map((r) => this.mapPluginStateRow(r));
+  }
+
+  recordPluginFault(pluginId: string, reason: string, maxFaults = 3, now = Date.now()): PluginStateRecord | null {
+    const existing = this.getPluginState(pluginId);
+    if (!existing) return null;
+    const nextFaults = existing.faultCount + 1;
+    const threshold = Math.max(1, Math.floor(maxFaults));
+    const shouldDisable = nextFaults >= threshold;
+    const next: PluginStateRecord = {
+      ...existing,
+      faultCount: nextFaults,
+      enabled: shouldDisable ? false : existing.enabled,
+      disabledReason: shouldDisable ? reason : existing.disabledReason,
+      updatedAt: now,
+    };
+    this.upsertPluginState(next);
+    return next;
+  }
+
+  resetPluginFaults(pluginId: string, enabled?: boolean, now = Date.now()): void {
+    const existing = this.getPluginState(pluginId);
+    if (!existing) return;
+    this.upsertPluginState({
+      ...existing,
+      enabled: enabled ?? existing.enabled,
+      faultCount: 0,
+      disabledReason: undefined,
+      updatedAt: now,
+    });
+  }
+
+  deletePluginState(pluginId: string): boolean {
+    const res = this.db.prepare(`DELETE FROM plugin_states WHERE plugin_id = ?`).run(pluginId);
+    return res.changes > 0;
+  }
+
+  private mapPluginStateRow(row: any): PluginStateRecord {
+    return {
+      pluginId: String(row.plugin_id),
+      version: String(row.version),
+      enabled: Number(row.enabled) === 1,
+      faultCount: Number(row.fault_count || 0),
+      disabledReason: row.disabled_reason ? String(row.disabled_reason) : undefined,
+      installedFrom: String(row.installed_from) as PluginInstallSource,
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  // ==================== Scheduled Tasks ====================
+
+  upsertScheduledTask(task: ScheduledTaskRecord): void {
+    this.db.prepare(`
+      INSERT INTO scheduled_tasks (task_id, owner_plugin, kind, expr, payload_json, status, next_run_at, last_run_at, last_error, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(task_id) DO UPDATE SET
+        owner_plugin = excluded.owner_plugin,
+        kind = excluded.kind,
+        expr = excluded.expr,
+        payload_json = excluded.payload_json,
+        status = excluded.status,
+        next_run_at = excluded.next_run_at,
+        last_run_at = excluded.last_run_at,
+        last_error = excluded.last_error
+    `).run(
+      task.taskId,
+      task.ownerPlugin ?? null,
+      task.kind,
+      task.expr,
+      task.payloadJson,
+      task.status,
+      task.nextRunAt ?? null,
+      task.lastRunAt ?? null,
+      task.lastError ?? null,
+      task.createdAt,
+    );
+  }
+
+  listScheduledTasks(filter?: { ownerPlugin?: string; status?: string }): ScheduledTaskRecord[] {
+    const where: string[] = [];
+    const params: any[] = [];
+    if (filter?.ownerPlugin) {
+      where.push('owner_plugin = ?');
+      params.push(filter.ownerPlugin);
+    }
+    if (filter?.status) {
+      where.push('status = ?');
+      params.push(filter.status);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM scheduled_tasks ${whereSql} ORDER BY created_at DESC`)
+      .all(...params);
+    return rows.map((r) => ({
+      taskId: String(r.task_id),
+      ownerPlugin: r.owner_plugin ? String(r.owner_plugin) : undefined,
+      kind: String(r.kind) as ScheduledTaskRecord['kind'],
+      expr: String(r.expr),
+      payloadJson: String(r.payload_json),
+      status: String(r.status) as ScheduledTaskRecord['status'],
+      nextRunAt: r.next_run_at != null ? Number(r.next_run_at) : undefined,
+      lastRunAt: r.last_run_at != null ? Number(r.last_run_at) : undefined,
+      lastError: r.last_error ? String(r.last_error) : undefined,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  updateScheduledTaskRun(
+    taskId: string,
+    patch: { status?: ScheduledTaskRecord['status']; nextRunAt?: number | null; lastRunAt?: number; lastError?: string | null },
+  ): void {
+    const existing = this.db.prepare(`SELECT * FROM scheduled_tasks WHERE task_id = ?`).get(taskId);
+    if (!existing) return;
+    this.db.prepare(`
+      UPDATE scheduled_tasks
+      SET status = ?, next_run_at = ?, last_run_at = ?, last_error = ?
+      WHERE task_id = ?
+    `).run(
+      patch.status ?? String(existing.status),
+      patch.nextRunAt === undefined ? existing.next_run_at : patch.nextRunAt,
+      patch.lastRunAt ?? existing.last_run_at,
+      patch.lastError === undefined ? existing.last_error : patch.lastError,
+      taskId,
+    );
+  }
+
+  deleteScheduledTasksByPlugin(pluginId: string): number {
+    const res = this.db.prepare(`DELETE FROM scheduled_tasks WHERE owner_plugin = ?`).run(pluginId);
+    return res.changes;
   }
 }

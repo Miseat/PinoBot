@@ -1,0 +1,441 @@
+/**
+ * 拟人社交外核协调器（SocialCoordinator）。
+ *
+ * 替代历史 3,218 行 engine.ts 中的消息路由与攒批调度胶水逻辑：
+ * - 串联 BurstCoordinator + EphemeralTopicCache + MemoryLearner + PromptAssembler + decideQuoteTarget + PinoAgentRuntime；
+ * - 支持群聊 @机器人 即时抢占、主动发言多句攒批与连续活跃段目标锁定、长任务 Ack-first 先回执；
+ * - 支持审批卡片下发、按钮回调 CAS 幂等恢复与主人文本审批快捷兜底（/approve <id>）。
+ */
+
+import type { PinoSqliteStore } from '../db/sqlite-store';
+import { PinoAgentRuntime, type AgentRunOutcome } from '../runtime/agent-runtime';
+import type {
+  AgentTool,
+  CanonicalMessage,
+  CardActionEvent,
+  ChannelAdapter,
+  ChannelType,
+  MemoryScopeKind,
+  ToolOrigin,
+} from '../types';
+import { BurstCoordinator, type BurstConfig } from './burst-coordinator';
+import { createMemoryTools, MemoryLearner } from './memory-matcher';
+import { createTerminalSendMessageTool, PromptAssembler, type SentMessageChunk } from './prompt-assembler';
+import { decideQuoteTarget, parseReplyTarget, resolveReplyTarget, type QuoteReplyMode } from './reply-target';
+import { canonicalToSocialRecord, type SocialChatRecord } from './social-record';
+import { EphemeralTopicCache, selectBurstTarget } from './topic-cache';
+
+export interface SocialCoordinatorOptions {
+  store: PinoSqliteStore;
+  runtime: PinoAgentRuntime;
+  adapters?: ChannelAdapter[];
+  getTools?: () => AgentTool[];
+  personaPrompt?: string;
+  quoteMode?: QuoteReplyMode;
+  burstConfig?: BurstConfig;
+  /** 群聊是否开启主动攒批接话（默认仅在 @机器人 时触发，设为 true 启用主动攒批） */
+  proactiveInGroup?: boolean;
+  /** 主动接话判定回调（默认命中问句或同话题活跃发言时进入攒批） */
+  shouldProactivelyRespond?: (record: SocialChatRecord, history: SocialChatRecord[]) => boolean;
+  maxHistoryPerConversation?: number;
+  now?: () => number;
+  setTimeoutFn?: (fn: () => void, ms: number) => any;
+  clearTimeoutFn?: (handle: any) => void;
+  ackHintText?: string;
+}
+
+const DEFAULT_QUESTION_TRIGGER_RE = /[?？]|怎么|为啥|为什么|推荐|帮忙|有人吗|怎么办|请问/;
+const APPROVE_CMD_RE = /^\/(?:approve|批准)\s+(tkt_[a-z0-9_]+)$/i;
+const REJECT_CMD_RE = /^\/(?:reject|拒绝)\s+(tkt_[a-z0-9_]+)$/i;
+
+export class SocialCoordinator {
+  private readonly store: PinoSqliteStore;
+  private readonly runtime: PinoAgentRuntime;
+  private readonly adapters = new Map<ChannelType, ChannelAdapter>();
+  private readonly getTools: () => AgentTool[];
+  private personaPrompt?: string;
+  private readonly quoteMode: QuoteReplyMode;
+  private readonly burstConfig: BurstConfig;
+  private readonly proactiveInGroup: boolean;
+  private readonly shouldProactivelyRespond: (record: SocialChatRecord, history: SocialChatRecord[]) => boolean;
+  private readonly maxHistory: number;
+  private readonly now: () => number;
+  private readonly ackHintText: string;
+
+  readonly topicCache = new EphemeralTopicCache();
+  readonly burst: BurstCoordinator<{ msg: CanonicalMessage; lockedUserId?: string; lockedUserName?: string; topicName?: string }>;
+  readonly memoryLearner: MemoryLearner;
+  private readonly histories = new Map<string, SocialChatRecord[]>();
+  private readonly ackedRuns = new Set<string>();
+
+  constructor(options: SocialCoordinatorOptions) {
+    this.store = options.store;
+    this.runtime = options.runtime;
+    this.getTools = options.getTools || (() => []);
+    this.personaPrompt = options.personaPrompt;
+    this.quoteMode = options.quoteMode || 'smart';
+    this.burstConfig = options.burstConfig || {};
+    this.proactiveInGroup = options.proactiveInGroup === true;
+    this.shouldProactivelyRespond = options.shouldProactivelyRespond
+      || ((rec) => DEFAULT_QUESTION_TRIGGER_RE.test(rec.text || ''));
+    this.maxHistory = Math.max(10, options.maxHistoryPerConversation ?? 40);
+    this.now = options.now || (() => Date.now());
+    this.ackHintText = options.ackHintText || '稍等，我翻下资料核对一眼~';
+    this.burst = new BurstCoordinator({
+      now: this.now,
+      setTimeoutFn: options.setTimeoutFn,
+      clearTimeoutFn: options.clearTimeoutFn,
+    });
+    this.memoryLearner = new MemoryLearner({ store: this.store, now: this.now });
+    for (const adapter of options.adapters || []) {
+      this.registerAdapter(adapter);
+    }
+  }
+
+  registerAdapter(adapter: ChannelAdapter): void {
+    this.adapters.set(adapter.channel, adapter);
+  }
+
+  setPersonaPrompt(prompt: string | undefined): void {
+    this.personaPrompt = prompt;
+  }
+
+  getHistory(channel: ChannelType, conversationId: string): SocialChatRecord[] {
+    return [...(this.histories.get(`${channel}:${conversationId}`) || [])];
+  }
+
+  private pushHistory(convKey: string, rec: SocialChatRecord): SocialChatRecord[] {
+    let list = this.histories.get(convKey);
+    if (!list) {
+      list = [];
+      this.histories.set(convKey, list);
+    }
+    list.push(rec);
+    if (list.length > this.maxHistory) {
+      list.splice(0, list.length - this.maxHistory);
+    }
+    return list;
+  }
+
+  private resolveMemoryScope(conversationId: string, origin: string): { scopeKind: MemoryScopeKind; scopeId: string } {
+    if (origin === 'group') return { scopeKind: 'group', scopeId: conversationId };
+    if (origin === 'owner-direct') return { scopeKind: 'user', scopeId: conversationId };
+    return { scopeKind: 'global', scopeId: 'global' };
+  }
+
+  async sendAckIfSlow(runId: string, channel: ChannelType, conversationId: string, hint?: string): Promise<void> {
+    if (this.ackedRuns.has(runId)) return;
+    const adapter = this.adapters.get(channel);
+    if (!adapter) return;
+    this.ackedRuns.add(runId);
+    await adapter.sendMessage({
+      channel,
+      conversationId,
+      text: hint || this.ackHintText,
+      noQuote: true,
+    });
+  }
+
+  /**
+   * 统一接收来自任一 ChannelAdapter 的标准消息事件。
+   */
+  async ingest(msg: CanonicalMessage): Promise<AgentRunOutcome | null> {
+    if (msg.sender.isBot) return null;
+    const convKey = `${msg.channel}:${msg.conversationId}`;
+    const record = canonicalToSocialRecord(msg);
+    const history = this.pushHistory(convKey, record);
+
+    // 长期记忆命中则单向隔离不写入短期新话题池
+    const scope = this.resolveMemoryScope(msg.conversationId, msg.conversationKind === 'group' ? 'group' : 'owner-direct');
+    const matchedMemories = this.memoryLearner.retrieve(scope.scopeKind, scope.scopeId, [record.text], { limit: 3 });
+    const topicRes = this.topicCache.ingest(convKey, record, this.now(), {
+      matchedMemory: matchedMemories.length > 0,
+    });
+
+    // 主人私聊文本审批兜底指令（/approve tkt_xxx / /reject tkt_xxx）
+    if (msg.conversationKind === 'direct' && msg.sender.role === 'owner') {
+      const approveMatch = APPROVE_CMD_RE.exec(record.text.trim());
+      if (approveMatch) {
+        return this.handleCardAction({
+          channel: msg.channel,
+          ticketId: approveMatch[1],
+          decision: 'approved',
+          actorId: msg.sender.id,
+          conversationId: msg.conversationId,
+          timestamp: this.now(),
+        });
+      }
+      const rejectMatch = REJECT_CMD_RE.exec(record.text.trim());
+      if (rejectMatch) {
+        return this.handleCardAction({
+          channel: msg.channel,
+          ticketId: rejectMatch[1],
+          decision: 'rejected',
+          actorId: msg.sender.id,
+          conversationId: msg.conversationId,
+          timestamp: this.now(),
+        });
+      }
+    }
+
+    // 私聊直通执行
+    if (msg.conversationKind === 'direct') {
+      return this.dispatchRun({ msg, record, history, matchedMemories });
+    }
+
+    // 群聊 @机器人：立即取消 pending 攒批并即时快回
+    if (msg.mentionsBot) {
+      this.burst.cancel(convKey, 'mentioned');
+      return this.dispatchRun({ msg, record, history, matchedMemories });
+    }
+
+    // 若当前已有 pending 攒批，判定是否续期或平滑改锁
+    const recordTopicId = topicRes.slotId || this.topicCache.matchSlot(convKey, record, this.now())?.id || 'misc';
+    if (this.burst.has(convKey)) {
+      this.burst.onIncoming(convKey, {
+        record,
+        context: { msg },
+        recordTopicId,
+        relock: () => {
+          const picked = selectBurstTarget({
+            records: history,
+            triggerRecord: record,
+            topicId: recordTopicId,
+            topicName: topicRes.slotName || '杂聊',
+            tagTopicOf: (r) => this.topicCache.matchSlot(convKey, r, this.now())?.id || 'misc',
+            now: this.now(),
+          });
+          return {
+            lockedUserId: picked.lockedUserId,
+            lockedUserName: picked.lockedUserName,
+            topicId: picked.topicId,
+            topicName: picked.topicName,
+            anchorTexts: picked.anchorTexts,
+          };
+        },
+      });
+      return null;
+    }
+
+    // 群聊主动接话：进入前置多句攒批
+    if (this.proactiveInGroup && this.shouldProactivelyRespond(record, history)) {
+      const target = selectBurstTarget({
+        records: history,
+        triggerRecord: record,
+        topicId: recordTopicId,
+        topicName: topicRes.slotName || '杂聊',
+        tagTopicOf: (r) => this.topicCache.matchSlot(convKey, r, this.now())?.id || 'misc',
+        now: this.now(),
+      });
+      this.burst.start(
+        {
+          conversationKey: convKey,
+          context: {
+            msg,
+            lockedUserId: target.lockedUserId,
+            lockedUserName: target.lockedUserName,
+            topicName: target.topicName,
+          },
+          record,
+          traceId: `burst_${this.now()}`,
+          lockedUserId: target.lockedUserId,
+          lockedUserName: target.lockedUserName,
+          topicId: target.topicId,
+          topicName: target.topicName,
+          anchorTexts: target.anchorTexts,
+        },
+        this.burstConfig,
+        (payload) => {
+          const latestHistory = this.getHistory(msg.channel, msg.conversationId);
+          void this.dispatchRun({
+            msg: payload.context.msg,
+            record: payload.record,
+            history: latestHistory,
+            lockedUserId: payload.lockedUserId || undefined,
+            lockedUserName: payload.lockedUserName || undefined,
+            topicName: payload.topicName,
+            matchedMemories,
+          });
+        },
+      );
+    }
+
+    return null;
+  }
+
+  /**
+   * 处理互动审批卡片按钮回调（CAS 幂等 + 乐观锁 + 更新卡片状态 + 投递恢复结果）。
+   */
+  async handleCardAction(action: CardActionEvent): Promise<AgentRunOutcome> {
+    const adapter = this.adapters.get(action.channel);
+    const outcome = await this.runtime.resumeFromApproval(action.ticketId, action.decision, action.actorId);
+    const ticket = this.store.getTicket(action.ticketId);
+    const cardMsgId = action.channelMessageId || ticket?.channelMessageId;
+
+    if (adapter && cardMsgId) {
+      let state: 'approved' | 'rejected' | 'expired' | 'conflict' = action.decision;
+      if (outcome.status === 'aborted_conflict') state = 'conflict';
+      else if (outcome.status === 'expired' || outcome.error === 'expired') state = 'expired';
+      await adapter.updateApprovalCard(cardMsgId, state, outcome.error || outcome.replyText);
+    }
+
+    if (adapter && !outcome.error?.includes('already_resolved') && outcome.replyText) {
+      await adapter.sendMessage({
+        channel: action.channel,
+        conversationId: action.conversationId,
+        text: outcome.replyText,
+        noQuote: true,
+      });
+    }
+    return outcome;
+  }
+
+  private async dispatchRun(input: {
+    msg: CanonicalMessage;
+    record: SocialChatRecord;
+    history: SocialChatRecord[];
+    lockedUserId?: string;
+    lockedUserName?: string;
+    topicName?: string;
+    matchedMemories?: ReturnType<MemoryLearner['retrieve']>;
+  }): Promise<AgentRunOutcome> {
+    const { msg, record, history } = input;
+    const convKey = `${msg.channel}:${msg.conversationId}`;
+    const origin: ToolOrigin = msg.conversationKind === 'group'
+      ? 'group'
+      : (msg.sender.role === 'owner' ? 'owner-direct' : 'local-webui');
+
+    const adapter = this.adapters.get(msg.channel);
+    const systemPrompt = PromptAssembler.buildStaticSystemPrompt(this.personaPrompt);
+    const assembled = PromptAssembler.assembleUserPrompt({
+      nowMs: this.now(),
+      conversationKind: msg.conversationKind,
+      lockedUserId: input.lockedUserId,
+      lockedUserName: input.lockedUserName,
+      topicName: input.topicName,
+      memories: input.matchedMemories,
+      history,
+      current: record,
+    });
+
+    let sentViaTerminalTool = false;
+    const sendTool = createTerminalSendMessageTool(async (chunk: SentMessageChunk) => {
+      sentViaTerminalTool = true;
+      if (!adapter) return;
+      const resolved = resolveReplyTarget(assembled.indexMap, record, chunk.replyToIndex);
+      const quote = decideQuoteTarget({
+        mode: this.quoteMode,
+        replyText: chunk.messages.join(' '),
+        records: history,
+        current: record,
+        explicitRecord: resolved.explicit && resolved.valid ? resolved.record : null,
+        lockedUserId: input.lockedUserId,
+        mention: msg.mentionsBot,
+      });
+      for (let i = 0; i < chunk.messages.length; i += 1) {
+        const text = chunk.messages[i];
+        await adapter.sendMessage({
+          channel: msg.channel,
+          conversationId: msg.conversationId,
+          text,
+          quoteMessageId: i === 0 && quote.shouldQuote ? quote.quoteId : undefined,
+          noQuote: i > 0 || !quote.shouldQuote,
+        });
+        this.pushHistory(convKey, {
+          id: `self-${this.now()}-${i}`,
+          userId: 'pinobot',
+          name: 'PinoBot',
+          text,
+          at: this.now(),
+          self: true,
+        });
+      }
+    });
+
+    const memoryTools = createMemoryTools(this.store, (cid, orig) => this.resolveMemoryScope(cid, orig));
+    const candidateTools = [...this.getTools(), ...memoryTools, sendTool];
+    const selectedTools = PromptAssembler.selectToolsByIntent({
+      text: record.text,
+      origin,
+      tools: candidateTools,
+    });
+
+    const outcome = await this.runtime.startRun({
+      origin,
+      channel: msg.channel,
+      conversationId: msg.conversationId,
+      sender: msg.sender,
+      system: systemPrompt,
+      user: assembled.userText,
+      tools: selectedTools,
+      maxRounds: origin === 'group' ? 3 : 8,
+      deadlineMs: origin === 'group' ? 20_000 : 120_000,
+    });
+
+    // 挂起待审批：自动向对应 IM 通道发送互动审批卡片
+    if (outcome.status === 'awaiting_approval' && outcome.tickets?.length && adapter) {
+      for (const ticket of outcome.tickets) {
+        const cardRes = await adapter.sendApprovalCard(msg.conversationId, {
+          ticketId: ticket.ticketId,
+          title: ticket.title,
+          summary: ticket.summary,
+          diffPreview: ticket.diffPreview,
+          riskLevel: ticket.riskLevel,
+          expiresAt: ticket.expiresAt,
+        });
+        if (cardRes.ok && cardRes.channelMessageId) {
+          this.store.setTicketChannelMessageId(ticket.ticketId, cardRes.channelMessageId);
+        }
+      }
+      return outcome;
+    }
+
+    // 常规文本回复（未走终结型 send_message 工具时由协调器统一解析引用并发送）
+    if (!sentViaTerminalTool && outcome.replyText && adapter) {
+      const parsed = parseReplyTarget(outcome.replyText);
+      const resolved = resolveReplyTarget(assembled.indexMap, record, parsed.index);
+      const quote = decideQuoteTarget({
+        mode: this.quoteMode,
+        replyText: parsed.text,
+        records: history,
+        current: record,
+        explicitRecord: resolved.explicit && resolved.valid ? resolved.record : null,
+        lockedUserId: input.lockedUserId,
+        mention: msg.mentionsBot,
+      });
+      await adapter.sendMessage({
+        channel: msg.channel,
+        conversationId: msg.conversationId,
+        text: parsed.text,
+        quoteMessageId: quote.shouldQuote ? quote.quoteId : undefined,
+        noQuote: !quote.shouldQuote,
+      });
+      this.pushHistory(convKey, {
+        id: `self-${this.now()}`,
+        userId: 'pinobot',
+        name: 'PinoBot',
+        text: parsed.text,
+        at: this.now(),
+        self: true,
+      });
+    }
+
+    // 只读异步沉淀已达热度的新话题簇到长期记忆（不影响主响应）
+    const scope = this.resolveMemoryScope(msg.conversationId, origin);
+    const ready = this.topicCache.exportReadyClusters(convKey, this.now(), { minMessages: 3 });
+    if (ready.length > 0) {
+      await this.memoryLearner.consumeClusters(scope.scopeKind, scope.scopeId, ready);
+    }
+
+    return outcome;
+  }
+
+  cancelPending(conversationKey: string, reason = 'cancelled'): void {
+    this.burst.cancel(conversationKey, reason);
+  }
+
+  dispose(): void {
+    this.burst.dispose();
+    this.topicCache.clear();
+  }
+}
