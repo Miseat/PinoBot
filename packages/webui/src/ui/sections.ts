@@ -299,6 +299,54 @@ export const WEBUI_SECTIONS_HTML = `
           <tbody id="groupOverridesBody"></tbody>
         </table>
       </div>
+
+      <div class="section-banner bridge">
+        <strong>外部 IM 通用社交能力（已硬排除本机控制台对话窗）</strong>
+        <span>以下三项仅在 QQ / 钉钉 / 飞书等真实 IM 场景下生效，按通道能力自动执行或降级</span>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>自动群管控（违禁词 / 黑名单）</h2>
+          <div class="field"><label><input type="checkbox" id="modEnabled" /> 全局默认启用自动群管控（可按群覆盖）</label></div>
+          <div class="grid-2">
+            <div class="field"><label>违禁分阈值</label><input id="modScoreThreshold" type="number" min="1" /></div>
+            <div class="field"><label>统计窗口（分钟）</label><input id="modWindowMinutes" type="number" min="1" /></div>
+            <div class="field"><label>禁言触发次数</label><input id="modMuteThreshold" type="number" min="1" /></div>
+            <div class="field"><label>禁言时长（分钟）</label><input id="modMuteMinutes" type="number" min="1" /></div>
+            <div class="field"><label>踢人触发次数</label><input id="modKickThreshold" type="number" min="1" /></div>
+          </div>
+          <div class="row" style="margin-bottom:10px;">
+            <label><input type="checkbox" id="modAutoDelete" /> 自动撤回</label>
+            <label><input type="checkbox" id="modSendNotice" /> 发送提醒</label>
+            <label><input type="checkbox" id="modAutoMute" /> 自动禁言</label>
+            <label><input type="checkbox" id="modAutoKick" /> 自动踢人</label>
+          </div>
+          <button class="btn primary sm" onclick="saveScenePolicies()">保存管控/表情/主动私发配置</button>
+          <p class="muted" id="modSummaryLabel" style="margin:8px 0 0 0;">已配置违禁词 0 条 · 黑名单 0 条</p>
+        </div>
+
+        <div class="card">
+          <h2>表情包随机补发 & 定时主动私发</h2>
+          <div class="field"><label><input type="checkbox" id="memeEnabled" /> 启用表情包补发（仅外部 IM 支持发图通道）</label></div>
+          <div class="grid-2">
+            <div class="field"><label>触发概率（0~1）</label><input id="memeProb" type="number" step="0.05" min="0" max="1" /></div>
+            <div class="field"><label>冷却间隔（秒）</label><input id="memeCooldown" type="number" min="1" /></div>
+            <div class="field"><label>每小时上限</label><input id="memeMaxHour" type="number" min="1" /></div>
+            <div class="field"><label>图库目录路径</label><input id="memeRoot" placeholder="data/memes" /></div>
+          </div>
+          <hr style="border:0;border-top:1px solid var(--border);margin:12px 0;" />
+          <div class="field"><label><input type="checkbox" id="pdEnabled" /> 启用定时主动私发（仅外部 IM 目标）</label></div>
+          <div class="grid-2">
+            <div class="field"><label>免打扰起（0~23）</label><input id="pdQuietStart" type="number" min="0" max="23" /></div>
+            <div class="field"><label>免打扰止（0~23）</label><input id="pdQuietEnd" type="number" min="0" max="23" /></div>
+            <div class="field"><label>每日上限（次）</label><input id="pdMaxDay" type="number" min="1" /></div>
+            <div class="field"><label>最大字数</label><input id="pdMaxChars" type="number" min="10" /></div>
+          </div>
+          <div class="field"><label>目标列表（每行格式：<span class="mono">qq-onebot:10001</span>）</label><textarea id="pdTargets" rows="2" placeholder="qq-onebot:10001"></textarea></div>
+          <button class="btn primary sm" onclick="saveScenePolicies()">保存管控/表情/主动私发配置</button>
+        </div>
+      </div>
     </section>
 
     <!-- 5. 记忆库 -->

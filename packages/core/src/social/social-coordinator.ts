@@ -23,6 +23,8 @@ import type {
   ToolOrigin,
 } from '../types';
 import { BurstCoordinator, type BurstConfig } from './burst-coordinator';
+import type { GroupModerationEngine } from './group-moderation';
+import type { MemePickerService } from './meme-picker';
 import { createMemoryTools, MemoryLearner } from './memory-matcher';
 import { createTerminalSendMessageTool, PromptAssembler, type SentMessageChunk } from './prompt-assembler';
 import { decideQuoteTarget, parseReplyTarget, resolveReplyTarget, type QuoteReplyMode } from './reply-target';
@@ -46,6 +48,8 @@ export interface SocialCoordinatorOptions {
   setTimeoutFn?: (fn: () => void, ms: number) => any;
   clearTimeoutFn?: (handle: any) => void;
   ackHintText?: string;
+  moderation?: GroupModerationEngine;
+  memePicker?: MemePickerService;
 }
 
 const DEFAULT_QUESTION_TRIGGER_RE = /[?？]|怎么|为啥|为什么|推荐|帮忙|有人吗|怎么办|请问/;
@@ -66,6 +70,8 @@ export class SocialCoordinator {
   private readonly now: () => number;
   private ackHintText: string;
   private groupOverrides: GroupOverrideConfig[] = [];
+  readonly moderation?: GroupModerationEngine;
+  readonly memePicker?: MemePickerService;
 
   readonly topicCache = new EphemeralTopicCache();
   readonly burst: BurstCoordinator<{ msg: CanonicalMessage; lockedUserId?: string; lockedUserName?: string; topicName?: string }>;
@@ -86,6 +92,8 @@ export class SocialCoordinator {
     this.maxHistory = Math.max(10, options.maxHistoryPerConversation ?? 40);
     this.now = options.now || (() => Date.now());
     this.ackHintText = options.ackHintText || '稍等，我翻下资料核对一眼~';
+    this.moderation = options.moderation;
+    this.memePicker = options.memePicker;
     this.burst = new BurstCoordinator({
       now: this.now,
       setTimeoutFn: options.setTimeoutFn,
@@ -251,6 +259,15 @@ export class SocialCoordinator {
       : undefined;
     if (groupOverride && groupOverride.enabled === false) {
       return null;
+    }
+
+    // 外部 IM 群聊自动群管控（硬排除 local-webui 与私聊）
+    if (this.moderation && msg.channel !== 'local-webui' && msg.conversationKind === 'group') {
+      const adapter = this.adapters.get(msg.channel);
+      const modRes = await this.moderation.evaluateAndEnforce(msg, adapter, groupOverride?.moderation);
+      if (modRes.triggered) {
+        return null;
+      }
     }
     const effectiveProactive = groupOverride?.proactiveInGroup !== undefined
       ? groupOverride.proactiveInGroup
@@ -504,6 +521,26 @@ export class SocialCoordinator {
         at: this.now(),
         self: true,
       });
+
+      // 外部 IM 回复后按策略补发表情包（硬排除 local-webui）
+      if (this.memePicker && msg.channel !== 'local-webui' && adapter.capabilities.supportsImageSend) {
+        const gOv = msg.conversationKind === 'group' ? this.findGroupOverride(msg.channel, msg.conversationId) : undefined;
+        const pickedMeme = this.memePicker.pickForReply({
+          channel: msg.channel,
+          conversationId: msg.conversationId,
+          replyText: parsed.text,
+          memeEnabledOverride: gOv?.memeEnabled,
+        });
+        if (pickedMeme) {
+          await adapter.sendMessage({
+            channel: msg.channel,
+            conversationId: msg.conversationId,
+            text: '',
+            noQuote: true,
+            images: [{ localPath: pickedMeme.filePath, mimeType: pickedMeme.mimeType }],
+          });
+        }
+      }
     }
 
     // 只读异步沉淀已达热度的新话题簇到长期记忆（不影响主响应）

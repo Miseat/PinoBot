@@ -13,6 +13,66 @@ export interface GroupOverrideConfig {
   proactiveInGroup?: boolean;
   readOnly?: boolean;
   personaOverride?: string;
+  moderation?: Partial<GroupModerationPolicy>;
+  memeEnabled?: boolean;
+}
+
+export interface ModerationWordRule {
+  id: number;
+  channel: MemoryChannel;
+  scopeId: string;
+  keyword: string;
+  score: number;
+  active: boolean;
+  createdAt: number;
+}
+
+export interface ModerationBlacklistEntry {
+  id: number;
+  channel: MemoryChannel;
+  scopeId: string;
+  userId: string;
+  reason?: string;
+  active: boolean;
+  createdAt: number;
+}
+
+export interface GroupModerationPolicy {
+  enabled: boolean;
+  scoreThreshold: number;
+  autoDelete: boolean;
+  sendNotice: boolean;
+  autoMute: boolean;
+  muteThreshold: number;
+  muteMinutes: number;
+  autoKick: boolean;
+  kickThreshold: number;
+  windowMinutes: number;
+}
+
+export interface MemePolicyConfig {
+  enabled: boolean;
+  memeRoot: string;
+  probability: number;
+  minIntervalSeconds: number;
+  maxPerHour: number;
+  recentLimit: number;
+}
+
+export interface ProactiveDirectTarget {
+  channel: Exclude<ChannelType, 'local-webui'>;
+  userId: string;
+  label?: string;
+}
+
+export interface ProactiveDirectConfig {
+  enabled: boolean;
+  targets: ProactiveDirectTarget[];
+  quietStartHour: number;
+  quietEndHour: number;
+  maxPerDay: number;
+  maxChars: number;
+  checkIntervalMinutes: number;
 }
 
 export interface SocialPolicyConfig {
@@ -164,6 +224,7 @@ export interface ReplyDeliveryRequest {
   quoteMessageId?: string;
   noQuote?: boolean;
   files?: Array<{ name: string; localPath: string; mimeType?: string }>;
+  images?: Array<{ localPath?: string; base64?: string; mimeType?: string }>;
 }
 
 export interface ReplyDeliveryResult {
@@ -184,6 +245,8 @@ export interface ChannelCapabilities {
   supportsInteractiveCard: boolean;
   supportsFileUpload: boolean;
   supportsStreamingEdit: boolean;
+  supportsModeration?: boolean;
+  supportsImageSend?: boolean;
   maxTextLength: number;
 }
 
@@ -202,6 +265,9 @@ export interface ChannelAdapter {
   start(onEvent: (event: CanonicalEvent) => void): Promise<void>;
   stop(): Promise<void>;
   sendMessage(req: ReplyDeliveryRequest): Promise<ReplyDeliveryResult>;
+  deleteMessage?(conversationId: string, messageId: string): Promise<{ ok: boolean; error?: string }>;
+  muteMember?(conversationId: string, userId: string, durationSec: number): Promise<{ ok: boolean; error?: string }>;
+  kickMember?(conversationId: string, userId: string): Promise<{ ok: boolean; error?: string }>;
   sendApprovalCard(
     conversationId: string,
     payload: ApprovalCardPayload,

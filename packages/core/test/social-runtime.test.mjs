@@ -490,3 +490,116 @@ test('记忆作用域按 channel + scopeKind + scopeId 严格隔离，且旧库�
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('v0.6.0 通用社交能力: 群管控/表情包/主动私发仅对外部 IM 生效，硬排除 local-webui', async () => {
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { GroupModerationEngine, MemePickerService, ProactiveDirectScheduler } = await import('../dist/index.js');
+
+  const store = new PinoSqliteStore(':memory:');
+  const memeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pinobot-memes-'));
+  await fs.writeFile(path.join(memeDir, 'happy.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+  try {
+    store.upsertModerationRule({ channel: 'qq-onebot', scopeId: '9001', keyword: '违规广告', score: 100 });
+    store.upsertMemory({ channel: 'qq-onebot', scopeKind: 'user', scopeId: '20002', category: 'fact', content: '喜欢打羽毛球' });
+
+    const ops = [];
+    const mockQqAdapter = {
+      channel: 'qq-onebot',
+      capabilities: { supportsQuote: true, supportsMention: true, supportsReaction: false, supportsInteractiveCard: false, supportsFileUpload: false, supportsStreamingEdit: false, supportsModeration: true, supportsImageSend: true, maxTextLength: 4500 },
+      async start() {},
+      async stop() {},
+      async sendMessage(req) { ops.push({ op: 'send', req }); return { ok: true, messageId: 'm1' }; },
+      async deleteMessage(cid, mid) { ops.push({ op: 'delete', cid, mid }); return { ok: true }; },
+      async muteMember(cid, uid, dur) { ops.push({ op: 'mute', cid, uid, dur }); return { ok: true }; },
+      async kickMember(cid, uid) { ops.push({ op: 'kick', cid, uid }); return { ok: true }; },
+      async sendApprovalCard() { return { ok: true }; },
+      async updateApprovalCard() {},
+    };
+
+    const mod = new GroupModerationEngine({
+      store,
+      policy: { enabled: true, scoreThreshold: 70, autoDelete: true, sendNotice: false, autoMute: true, muteThreshold: 2, muteMinutes: 10, autoKick: true, kickThreshold: 3, windowMinutes: 60 },
+    });
+
+    // 1) local-webui 硬排除：即便含违禁词也绝不触发
+    const webuiRes = await mod.evaluateAndEnforce({
+      channel: 'local-webui',
+      conversationId: 'group:9001',
+      conversationKind: 'group',
+      messageId: 'w1',
+      sender: { id: 'u1', displayName: '测试', role: 'member' },
+      text: '发一条违规广告',
+      attachments: [],
+      mentionsBot: false,
+      mentionedUserIds: [],
+      timestamp: Date.now(),
+    }, mockQqAdapter);
+    assert.equal(webuiRes.triggered, false);
+
+    // 2) qq-onebot 群聊连续 3 次触发：撤回 -> 禁言 -> 踢人
+    const mkMsg = (id) => ({
+      channel: 'qq-onebot',
+      conversationId: 'group:9001',
+      conversationKind: 'group',
+      messageId: id,
+      sender: { id: 'bad_u', displayName: '坏人', role: 'member' },
+      text: '这是违规广告',
+      attachments: [],
+      mentionsBot: false,
+      mentionedUserIds: [],
+      timestamp: Date.now(),
+    });
+    const r1 = await mod.evaluateAndEnforce(mkMsg('m1'), mockQqAdapter);
+    const r2 = await mod.evaluateAndEnforce(mkMsg('m2'), mockQqAdapter);
+    const r3 = await mod.evaluateAndEnforce(mkMsg('m3'), mockQqAdapter);
+    assert.ok(r1.actionsTaken.includes('deleted'));
+    assert.ok(r2.actionsTaken.includes('muted_10m'));
+    assert.ok(r3.actionsTaken.includes('kicked'));
+
+    // 3) 表情包硬排除 local-webui，对 qq-onebot 正常抽取且尊重冷却
+    let fakeNow = Date.now();
+    const picker = new MemePickerService({
+      policy: { enabled: true, memeRoot: memeDir, probability: 1, minIntervalSeconds: 30, maxPerHour: 5, recentLimit: 3 },
+      now: () => fakeNow,
+      random: () => 0.1,
+    });
+    assert.equal(picker.pickForReply({ channel: 'local-webui', conversationId: 'x', replyText: '哈哈' }), null);
+    assert.ok(picker.pickForReply({ channel: 'qq-onebot', conversationId: 'group:9001', replyText: '哈哈' }));
+    assert.equal(picker.pickForReply({ channel: 'qq-onebot', conversationId: 'group:9001', replyText: '哈哈' }), null);
+
+    // 4) 主动私发硬排除 local-webui、尊重免打扰与每日上限
+    const noon = new Date('2026-12-29T12:00:00').getTime();
+    const scheduler = new ProactiveDirectScheduler({
+      store,
+      getAdapter: (ch) => (ch === 'qq-onebot' ? mockQqAdapter : undefined),
+      llm: async () => ({ ok: true, text: '中午好，今天去打羽毛球吗？' }),
+      getPersona: () => '自然友好',
+      config: {
+        enabled: true,
+        targets: [
+          { channel: 'local-webui', userId: 'owner' },
+          { channel: 'qq-onebot', userId: '20002' },
+        ],
+        quietStartHour: 0,
+        quietEndHour: 8,
+        maxPerDay: 1,
+        maxChars: 60,
+        checkIntervalMinutes: 30,
+      },
+      now: () => noon,
+    });
+    const t1 = await scheduler.tick();
+    assert.equal(t1.length, 1);
+    assert.equal(t1[0].sent, true);
+    const t2 = await scheduler.tick();
+    assert.equal(t2[0].sent, false);
+    assert.equal(t2[0].reason, 'daily_limit');
+    scheduler.stop();
+  } finally {
+    store.close();
+    await fs.rm(memeDir, { recursive: true, force: true });
+  }
+});

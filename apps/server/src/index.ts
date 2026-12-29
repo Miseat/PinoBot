@@ -12,7 +12,15 @@
 
 import * as path from 'node:path';
 import { ChannelManager } from '@pinobot/adapters';
-import { ChatProvider, PinoAgentRuntime, PinoSqliteStore, SocialCoordinator } from '@pinobot/core';
+import {
+  ChatProvider,
+  GroupModerationEngine,
+  MemePickerService,
+  PinoAgentRuntime,
+  PinoSqliteStore,
+  ProactiveDirectScheduler,
+  SocialCoordinator,
+} from '@pinobot/core';
 import { PluginHost, PluginMarketplaceClient } from '@pinobot/plugin-host';
 import { LocalFileSandbox, createFileSandboxTools, createReadWebpageTool, createWebSearchTool } from '@pinobot/tools';
 import { PinoConfigStore, PinoLogBuffer, createDemoLlmCaller, createWebUiServer } from '@pinobot/webui';
@@ -87,6 +95,8 @@ const runtime = new PinoAgentRuntime({
 
 const pubCfg = configStore.getInternalConfig();
 const logBuffer = new PinoLogBuffer(1000);
+const moderationEngine = new GroupModerationEngine({ store, policy: pubCfg.moderation });
+const memePicker = new MemePickerService({ policy: pubCfg.meme });
 coordinator = new SocialCoordinator({
   store,
   runtime,
@@ -96,10 +106,19 @@ coordinator = new SocialCoordinator({
     || pubCfg.channels.dingtalk.proactiveInGroup
     || pubCfg.channels.feishu.proactiveInGroup
     || pubCfg.channels.qqOneBot.proactiveInGroup,
+  moderation: moderationEngine,
+  memePicker,
 });
 coordinator.updateSocialPolicy(pubCfg.social);
 coordinator.setGroupOverrides(pubCfg.groupOverrides);
 const channelManager = new ChannelManager(coordinator);
+const proactiveScheduler = new ProactiveDirectScheduler({
+  store,
+  getAdapter: (ch) => channelManager.getAdapters().find((a) => a.channel === ch),
+  llm: resolveLlm,
+  getPersona: () => configStore.getInternalConfig().llm.systemPrompt,
+  config: pubCfg.proactiveDirect,
+});
 
 const server = createWebUiServer({
   store,
@@ -109,8 +128,9 @@ const server = createWebUiServer({
   marketplace,
   channelManager,
   coordinator,
+  proactiveScheduler,
   logBuffer,
-  version: '0.5.0',
+  version: '0.6.0',
 });
 
 async function boot(): Promise<void> {
@@ -121,7 +141,8 @@ async function boot(): Promise<void> {
     feishu: chCfg.feishu,
     qqOneBot: chCfg.qqOneBot,
   });
-  logBuffer.info('server', `启动完成，已发现插件 ${loadedPlugins.length} 个`);
+  proactiveScheduler.start();
+  logBuffer.info('server', `启动完成，已发现插件 ${loadedPlugins.length} 个，表情包 ${memePicker.count()} 张`);
   logBuffer.info('channels', `通道状态: ${statuses.map((s) => `${s.channel}=${s.status}`).join(', ')}`);
 
   server.listen(port, host, () => {
@@ -129,7 +150,7 @@ async function boot(): Promise<void> {
     const actualPort = typeof addr === 'object' && addr ? addr.port : port;
     const pub = configStore.getPublicConfig();
     console.log('==============================================');
-    console.log('  PinoBot Server v0.5.0 已启动');
+    console.log('  PinoBot Server v0.6.0 已启动');
     console.log(`  控制台地址: http://${host}:${actualPort}`);
     console.log(`  数据库路径: ${dbPath}`);
     console.log(`  插件目录  : ${pluginsDir} (已发现 ${loadedPlugins.length} 个)`);
@@ -146,6 +167,7 @@ async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`[PinoBot] 收到 ${signal}，正在优雅关闭...`);
+  proactiveScheduler.stop();
   coordinator.dispose();
   await channelManager.stopAll().catch(() => {});
   await pluginHost.dispose().catch(() => {});

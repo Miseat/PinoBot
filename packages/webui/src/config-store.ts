@@ -8,7 +8,19 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { ChannelType, GroupOverrideConfig, SocialPolicyConfig } from '@pinobot/core';
+import type {
+  ChannelType,
+  GroupModerationPolicy,
+  GroupOverrideConfig,
+  MemePolicyConfig,
+  ProactiveDirectConfig,
+  SocialPolicyConfig,
+} from '@pinobot/core';
+import {
+  DEFAULT_MEME_POLICY,
+  DEFAULT_MODERATION_POLICY,
+  DEFAULT_PROACTIVE_DIRECT_CONFIG,
+} from '@pinobot/core';
 
 export interface PinoLlmConfig {
   mode: 'demo' | 'live';
@@ -67,6 +79,9 @@ export interface PinoAppConfig {
   channels: PinoChannelsConfig;
   social: SocialPolicyConfig;
   groupOverrides: GroupOverrideConfig[];
+  moderation: GroupModerationPolicy;
+  meme: MemePolicyConfig;
+  proactiveDirect: ProactiveDirectConfig;
 }
 
 export interface PublicPinoConfig {
@@ -118,6 +133,9 @@ export interface PublicPinoConfig {
   };
   social: SocialPolicyConfig;
   groupOverrides: GroupOverrideConfig[];
+  moderation: GroupModerationPolicy;
+  meme: MemePolicyConfig;
+  proactiveDirect: ProactiveDirectConfig;
 }
 
 export const DEFAULT_SYSTEM_PROMPT =
@@ -181,6 +199,9 @@ function defaultConfig(): PinoAppConfig {
     },
     social: { ...DEFAULT_SOCIAL_POLICY },
     groupOverrides: [],
+    moderation: { ...DEFAULT_MODERATION_POLICY },
+    meme: { ...DEFAULT_MEME_POLICY },
+    proactiveDirect: { ...DEFAULT_PROACTIVE_DIRECT_CONFIG, targets: [] },
   };
 }
 
@@ -219,6 +240,12 @@ function normalizeGroupOverrides(val: unknown): GroupOverrideConfig[] {
     };
     if (typeof (item as any).proactiveInGroup === 'boolean') {
       entry.proactiveInGroup = (item as any).proactiveInGroup;
+    }
+    if (typeof (item as any).memeEnabled === 'boolean') {
+      entry.memeEnabled = (item as any).memeEnabled;
+    }
+    if ((item as any).moderation && typeof (item as any).moderation === 'object') {
+      entry.moderation = { ...(item as any).moderation };
     }
     out.push(entry);
   }
@@ -330,6 +357,15 @@ export class PinoConfigStore {
         },
         social,
         groupOverrides: normalizeGroupOverrides(raw?.groupOverrides),
+        moderation: { ...DEFAULT_MODERATION_POLICY, ...(raw?.moderation || {}) },
+        meme: { ...DEFAULT_MEME_POLICY, ...(raw?.meme || {}) },
+        proactiveDirect: {
+          ...DEFAULT_PROACTIVE_DIRECT_CONFIG,
+          ...(raw?.proactiveDirect || {}),
+          targets: Array.isArray(raw?.proactiveDirect?.targets)
+            ? raw.proactiveDirect.targets.filter((t: any) => t && t.channel !== 'local-webui' && String(t.userId || '').trim())
+            : [],
+        },
       };
     } catch {
       return base;
@@ -356,6 +392,12 @@ export class PinoConfigStore {
       },
       social: { ...this.config.social },
       groupOverrides: this.config.groupOverrides.map((o) => ({ ...o })),
+      moderation: { ...this.config.moderation },
+      meme: { ...this.config.meme },
+      proactiveDirect: {
+        ...this.config.proactiveDirect,
+        targets: this.config.proactiveDirect.targets.map((t) => ({ ...t })),
+      },
     };
   }
 
@@ -412,6 +454,12 @@ export class PinoConfigStore {
       },
       social: { ...this.config.social },
       groupOverrides: this.config.groupOverrides.map((o) => ({ ...o })),
+      moderation: { ...this.config.moderation },
+      meme: { ...this.config.meme },
+      proactiveDirect: {
+        ...this.config.proactiveDirect,
+        targets: this.config.proactiveDirect.targets.map((t) => ({ ...t })),
+      },
     };
   }
 
@@ -425,6 +473,9 @@ export class PinoConfigStore {
     };
     social?: Partial<SocialPolicyConfig>;
     groupOverrides?: GroupOverrideConfig[];
+    moderation?: Partial<GroupModerationPolicy>;
+    meme?: Partial<MemePolicyConfig>;
+    proactiveDirect?: Partial<ProactiveDirectConfig>;
   }): PublicPinoConfig {
     if (patch.llm) {
       const next = { ...this.config.llm };
@@ -503,6 +554,27 @@ export class PinoConfigStore {
 
     if (patch.groupOverrides !== undefined) {
       this.config.groupOverrides = normalizeGroupOverrides(patch.groupOverrides);
+    }
+
+    if (patch.moderation) {
+      this.config.moderation = { ...this.config.moderation, ...patch.moderation };
+    }
+
+    if (patch.meme) {
+      this.config.meme = { ...this.config.meme, ...patch.meme };
+    }
+
+    if (patch.proactiveDirect) {
+      const nextTargets = patch.proactiveDirect.targets !== undefined
+        ? (Array.isArray(patch.proactiveDirect.targets)
+          ? patch.proactiveDirect.targets.filter((t) => t && (t.channel as string) !== 'local-webui' && String(t.userId || '').trim())
+          : [])
+        : this.config.proactiveDirect.targets;
+      this.config.proactiveDirect = {
+        ...this.config.proactiveDirect,
+        ...patch.proactiveDirect,
+        targets: nextTargets,
+      };
     }
 
     this.saveToDisk();

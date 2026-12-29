@@ -279,7 +279,11 @@ async function reconnectChannels() {
 }
 
 async function loadPersonaAndGroups() {
-  const cfgRes = await api('/api/config');
+  const [cfgRes, rulesRes, blRes] = await Promise.all([
+    api('/api/config'),
+    api('/api/moderation/rules'),
+    api('/api/moderation/blacklist'),
+  ]);
   const s = cfgRes.config.social || {};
   document.getElementById('spSystemPrompt').value = cfgRes.config.llm.systemPrompt || '';
   document.getElementById('spQuoteMode').value = s.quoteMode || 'smart';
@@ -291,6 +295,79 @@ async function loadPersonaAndGroups() {
   document.getElementById('spProactive').checked = Boolean(s.proactiveInGroup);
   currentOverrides = Array.isArray(cfgRes.config.groupOverrides) ? cfgRes.config.groupOverrides : [];
   renderGroupOverrides();
+
+  const mod = cfgRes.config.moderation || {};
+  document.getElementById('modEnabled').checked = Boolean(mod.enabled);
+  document.getElementById('modScoreThreshold').value = mod.scoreThreshold ?? 70;
+  document.getElementById('modWindowMinutes').value = mod.windowMinutes ?? 1440;
+  document.getElementById('modMuteThreshold').value = mod.muteThreshold ?? 3;
+  document.getElementById('modMuteMinutes').value = mod.muteMinutes ?? 60;
+  document.getElementById('modKickThreshold').value = mod.kickThreshold ?? 6;
+  document.getElementById('modAutoDelete').checked = mod.autoDelete !== false;
+  document.getElementById('modSendNotice').checked = mod.sendNotice !== false;
+  document.getElementById('modAutoMute').checked = mod.autoMute !== false;
+  document.getElementById('modAutoKick').checked = Boolean(mod.autoKick);
+  document.getElementById('modSummaryLabel').textContent = '已配置违禁词 ' + (rulesRes.rules || []).length + ' 条 · 黑名单 ' + (blRes.blacklist || []).length + ' 条';
+
+  const meme = cfgRes.config.meme || {};
+  document.getElementById('memeEnabled').checked = Boolean(meme.enabled);
+  document.getElementById('memeProb').value = meme.probability ?? 0.35;
+  document.getElementById('memeCooldown').value = meme.minIntervalSeconds ?? 15;
+  document.getElementById('memeMaxHour').value = meme.maxPerHour ?? 8;
+  document.getElementById('memeRoot').value = meme.memeRoot || '';
+
+  const pd = cfgRes.config.proactiveDirect || {};
+  document.getElementById('pdEnabled').checked = Boolean(pd.enabled);
+  document.getElementById('pdQuietStart').value = pd.quietStartHour ?? 0;
+  document.getElementById('pdQuietEnd').value = pd.quietEndHour ?? 8;
+  document.getElementById('pdMaxDay').value = pd.maxPerDay ?? 1;
+  document.getElementById('pdMaxChars').value = pd.maxChars ?? 60;
+  document.getElementById('pdTargets').value = (pd.targets || []).map((t) => t.channel + ':' + t.userId).join('\\n');
+}
+async function saveScenePolicies() {
+  const targets = document.getElementById('pdTargets').value
+    .split(/\\r?\\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const idx = line.indexOf(':');
+      if (idx <= 0) return null;
+      return { channel: line.slice(0, idx).trim(), userId: line.slice(idx + 1).trim() };
+    })
+    .filter((t) => t && t.channel !== 'local-webui' && t.userId);
+  try {
+    await api('/api/config', { method: 'POST', body: JSON.stringify({
+      moderation: {
+        enabled: document.getElementById('modEnabled').checked,
+        scoreThreshold: Number(document.getElementById('modScoreThreshold').value || 70),
+        windowMinutes: Number(document.getElementById('modWindowMinutes').value || 1440),
+        muteThreshold: Number(document.getElementById('modMuteThreshold').value || 3),
+        muteMinutes: Number(document.getElementById('modMuteMinutes').value || 60),
+        kickThreshold: Number(document.getElementById('modKickThreshold').value || 6),
+        autoDelete: document.getElementById('modAutoDelete').checked,
+        sendNotice: document.getElementById('modSendNotice').checked,
+        autoMute: document.getElementById('modAutoMute').checked,
+        autoKick: document.getElementById('modAutoKick').checked,
+      },
+      meme: {
+        enabled: document.getElementById('memeEnabled').checked,
+        probability: Number(document.getElementById('memeProb').value || 0.35),
+        minIntervalSeconds: Number(document.getElementById('memeCooldown').value || 15),
+        maxPerHour: Number(document.getElementById('memeMaxHour').value || 8),
+        memeRoot: document.getElementById('memeRoot').value.trim(),
+      },
+      proactiveDirect: {
+        enabled: document.getElementById('pdEnabled').checked,
+        quietStartHour: Number(document.getElementById('pdQuietStart').value || 0),
+        quietEndHour: Number(document.getElementById('pdQuietEnd').value || 8),
+        maxPerDay: Number(document.getElementById('pdMaxDay').value || 1),
+        maxChars: Number(document.getElementById('pdMaxChars').value || 60),
+        targets,
+      },
+    }) });
+    alert('外部 IM 场景策略已保存并热同步（本机控制台已自动隔离）');
+    loadPersonaAndGroups();
+  } catch (e) { alert(e.message); }
 }
 function renderGroupOverrides() {
   const tbody = document.getElementById('groupOverridesBody');

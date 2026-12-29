@@ -8,6 +8,7 @@
  * - QQ 无原生互动审批卡片，高危操作自动降级为文本 /approve <ticketId> 与 /reject <ticketId> 指令。
  */
 
+import * as fs from 'node:fs';
 import type {
   ApprovalCardPayload,
   CanonicalAttachment,
@@ -99,6 +100,8 @@ export class QqOneBotAdapter implements ChannelAdapter {
     supportsInteractiveCard: false,
     supportsFileUpload: false,
     supportsStreamingEdit: false,
+    supportsModeration: true,
+    supportsImageSend: true,
     maxTextLength: 4500,
   };
 
@@ -357,7 +360,25 @@ export class QqOneBotAdapter implements ChannelAdapter {
       if (uid) segments.push({ type: 'at', data: { qq: String(uid) } });
     }
     const bodyText = String(req.text || '').slice(0, this.capabilities.maxTextLength);
-    segments.push({ type: 'text', data: { text: segments.length > 0 ? ` ${bodyText}` : bodyText } });
+    if (bodyText) {
+      segments.push({ type: 'text', data: { text: segments.length > 0 ? ` ${bodyText}` : bodyText } });
+    }
+    for (const img of req.images || []) {
+      let b64 = img.base64 ? String(img.base64).replace(/^base64:\/\//, '') : '';
+      if (!b64 && img.localPath) {
+        try {
+          b64 = fs.readFileSync(img.localPath).toString('base64');
+        } catch {
+          continue;
+        }
+      }
+      if (b64) {
+        segments.push({ type: 'image', data: { file: `base64://${b64}` } });
+      }
+    }
+    if (segments.length === 0) {
+      return { ok: false, error: '消息内容与图片均为空' };
+    }
 
     this.echoSeq += 1;
     const echo = `pino_ob_${this.now()}_${this.echoSeq}`;
@@ -372,6 +393,39 @@ export class QqOneBotAdapter implements ChannelAdapter {
     } catch (err: any) {
       return { ok: false, error: String(err?.message || err) };
     }
+  }
+
+  private sendAction(action: string, params: Record<string, unknown>): { ok: boolean; error?: string } {
+    if (!this.ws || this.status !== 'connected') {
+      return { ok: false, error: 'QQ OneBot WebSocket 未连接' };
+    }
+    this.echoSeq += 1;
+    const echo = `pino_ob_${this.now()}_${this.echoSeq}`;
+    try {
+      this.ws.send(JSON.stringify({ action, params, echo }));
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: String(err?.message || err) };
+    }
+  }
+
+  async deleteMessage(_conversationId: string, messageId: string): Promise<{ ok: boolean; error?: string }> {
+    const mid = /^\d+$/.test(String(messageId)) ? Number(messageId) : messageId;
+    return this.sendAction('delete_msg', { message_id: mid });
+  }
+
+  async muteMember(conversationId: string, userId: string, durationSec: number): Promise<{ ok: boolean; error?: string }> {
+    const gidStr = String(conversationId || '').replace(/^group:/, '').trim();
+    const gid = /^\d+$/.test(gidStr) ? Number(gidStr) : gidStr;
+    const uid = /^\d+$/.test(String(userId)) ? Number(userId) : userId;
+    return this.sendAction('set_group_ban', { group_id: gid, user_id: uid, duration: Math.max(0, Math.floor(durationSec)) });
+  }
+
+  async kickMember(conversationId: string, userId: string): Promise<{ ok: boolean; error?: string }> {
+    const gidStr = String(conversationId || '').replace(/^group:/, '').trim();
+    const gid = /^\d+$/.test(gidStr) ? Number(gidStr) : gidStr;
+    const uid = /^\d+$/.test(String(userId)) ? Number(userId) : userId;
+    return this.sendAction('set_group_kick', { group_id: gid, user_id: uid, reject_add_request: false });
   }
 
   async sendApprovalCard(

@@ -358,7 +358,26 @@ test('QqOneBotAdapter: 段数组/CQ码双解析、表情标记、群白名单、
   assert.equal(cardPacket.action, 'send_private_msg');
   assert.match(cardPacket.params.message[0].data.text, /\/approve tkt_qq_1/);
 
-  // 6) ChannelManager 返回 3 个通道快照
+  // 6) v0.6.0 图片 base64 发送 + 撤回/禁言/踢人 OneBot 动作
+  const imgRes = await adapter.sendMessage({
+    channel: 'qq-onebot',
+    conversationId: 'group:90001',
+    text: '',
+    images: [{ base64: 'AQID', mimeType: 'image/png' }],
+  });
+  assert.equal(imgRes.ok, true);
+  const imgPacket = wsInstance.sent[wsInstance.sent.length - 1];
+  assert.equal(imgPacket.params.message[0].type, 'image');
+  assert.equal(imgPacket.params.message[0].data.file, 'base64://AQID');
+
+  assert.equal((await adapter.deleteMessage('group:90001', '501')).ok, true);
+  assert.equal(wsInstance.sent[wsInstance.sent.length - 1].action, 'delete_msg');
+  assert.equal((await adapter.muteMember('group:90001', '20002', 600)).ok, true);
+  assert.equal(wsInstance.sent[wsInstance.sent.length - 1].action, 'set_group_ban');
+  assert.equal((await adapter.kickMember('group:90001', '20002')).ok, true);
+  assert.equal(wsInstance.sent[wsInstance.sent.length - 1].action, 'set_group_kick');
+
+  // 7) ChannelManager 返回 3 个通道快照
   const runtime = new PinoAgentRuntime({ store, tools: [], llm: async () => ({ ok: true, text: 'ok' }) });
   const coordinator = new SocialCoordinator({ store, runtime });
   const mgr = new ChannelManager(coordinator);

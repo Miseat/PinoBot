@@ -85,3 +85,16 @@ export {
   SocialCoordinator,
   type SocialCoordinatorOptions,
 } from './social/social-coordinator';
+export {
+  DEFAULT_MODERATION_POLICY,
+  GroupModerationEngine,
+  type ModerationDecision,
+} from './social/group-moderation';
+export {
+  DEFAULT_MEME_POLICY,
+  MemePickerService,
+} from './social/meme-picker';
+export {
+  DEFAULT_PROACTIVE_DIRECT_CONFIG,
+  ProactiveDirectScheduler,
+} from './social/proactive-direct';

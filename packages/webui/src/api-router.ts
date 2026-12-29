@@ -16,6 +16,7 @@ import {
   type MemoryScopeKind,
   type MonitorQueryOptions,
   type PinoSqliteStore,
+  type ProactiveDirectScheduler,
   type SocialCoordinator,
   type ToolOrigin,
   type TrashRestoreConflictStrategy,
@@ -48,6 +49,7 @@ export interface WebUiServerOptions {
   marketplace?: PluginMarketplaceClient;
   channelManager?: ChannelManager;
   coordinator?: SocialCoordinator;
+  proactiveScheduler?: ProactiveDirectScheduler;
   logBuffer?: PinoLogBuffer;
   llmOverride?: LlmCaller;
   builderLlmOverride?: LlmCaller;
@@ -106,7 +108,7 @@ function extractToken(req: http.IncomingMessage): string {
 }
 
 export function createWebUiServer(options: WebUiServerOptions): http.Server {
-  const { store, sandbox, configStore, pluginHost, marketplace, channelManager, coordinator } = options;
+  const { store, sandbox, configStore, pluginHost, marketplace, channelManager, coordinator, proactiveScheduler } = options;
   const logBuffer = options.logBuffer || new PinoLogBuffer(1000);
   const version = options.version || '0.5.0';
   const demoLlm = createDemoLlmCaller(() => store.listGrants()[0]?.realPath ?? null);
@@ -281,17 +283,86 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
             channels: body?.channels,
             social: body?.social,
             groupOverrides: body?.groupOverrides,
+            moderation: body?.moderation,
+            meme: body?.meme,
+            proactiveDirect: body?.proactiveDirect,
           });
           if (coordinator) {
             const internal = configStore.getInternalConfig();
             coordinator.setPersonaPrompt(internal.llm.systemPrompt);
             coordinator.updateSocialPolicy(internal.social);
             coordinator.setGroupOverrides(internal.groupOverrides);
+            coordinator.moderation?.updatePolicy(internal.moderation);
+            coordinator.memePicker?.updatePolicy(internal.meme);
+          }
+          if (proactiveScheduler) {
+            proactiveScheduler.updateConfig(configStore.getInternalConfig().proactiveDirect);
           }
           logBuffer.info('config', '配置已保存并热同步至运行时');
           sendJson(res, 200, { ok: true, config: updated });
           return;
         }
+      }
+
+      // 2.4 自动群管控规则与黑名单接口（仅外部 IM 群聊生效）
+      if (pathname === '/api/moderation/rules') {
+        if (method === 'GET') {
+          const channel = urlObj.searchParams.get('channel') || undefined;
+          const scopeId = urlObj.searchParams.get('scopeId') || undefined;
+          sendJson(res, 200, { ok: true, rules: store.listModerationRules({ channel, scopeId, activeOnly: false }) });
+          return;
+        }
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          const keyword = String(body?.keyword || '').trim();
+          if (!keyword) {
+            sendJson(res, 400, { ok: false, error: '违禁词不能为空' });
+            return;
+          }
+          const rule = store.upsertModerationRule({
+            channel: (body?.channel || 'global') as MemoryChannel,
+            scopeId: String(body?.scopeId || 'global'),
+            keyword,
+            score: Number(body?.score ?? 100),
+            active: body?.active !== false,
+          });
+          sendJson(res, 200, { ok: true, rule });
+          return;
+        }
+      }
+      const modRuleDel = /^\/api\/moderation\/rules\/(\d+)$/.exec(pathname);
+      if (modRuleDel && method === 'DELETE') {
+        const ok = store.deleteModerationRule(Number(modRuleDel[1]));
+        sendJson(res, ok ? 200 : 404, { ok });
+        return;
+      }
+      if (pathname === '/api/moderation/blacklist') {
+        if (method === 'GET') {
+          sendJson(res, 200, { ok: true, blacklist: store.listBlacklist({ activeOnly: false }) });
+          return;
+        }
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          const userId = String(body?.userId || '').trim();
+          if (!userId) {
+            sendJson(res, 400, { ok: false, error: 'userId 不能为空' });
+            return;
+          }
+          const entry = store.upsertBlacklist({
+            channel: (body?.channel || 'global') as MemoryChannel,
+            scopeId: String(body?.scopeId || 'global'),
+            userId,
+            reason: body?.reason ? String(body.reason) : undefined,
+          });
+          sendJson(res, 200, { ok: true, entry });
+          return;
+        }
+      }
+      const modBlDel = /^\/api\/moderation\/blacklist\/(\d+)$/.exec(pathname);
+      if (modBlDel && method === 'DELETE') {
+        const ok = store.deleteBlacklist(Number(modBlDel[1]));
+        sendJson(res, ok ? 200 : 404, { ok });
+        return;
       }
 
       // 2.5 分群独立配置接口

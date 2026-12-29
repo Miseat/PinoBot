@@ -114,17 +114,17 @@ export const WEBUI_STYLES = `
   /* 右侧主区与毛玻璃顶栏 */
   .main-wrap { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
   header.topbar {
-    height: 58px; flex-shrink: 0; background: var(--topbar-bg); border-bottom: 1px solid var(--border);
-    backdrop-filter: blur(10px); padding: 0 24px;
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    min-height: 58px; flex-shrink: 0; background: var(--topbar-bg); border-bottom: 1px solid var(--border);
+    backdrop-filter: blur(10px); padding: 8px 20px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
   }
   .crumb { display: flex; align-items: center; gap: 8px; font-size: 13px; min-width: 0; }
   .crumb .muted { color: var(--muted); }
   .crumb strong { font-weight: 600; color: var(--text); white-space: nowrap; }
-  .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
+  .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
   .token-input {
     border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 5px 10px;
-    font-size: 12px; width: 158px; background: var(--panel); color: var(--text);
+    font-size: 12px; width: 140px; max-width: 100%; background: var(--panel); color: var(--text);
   }
 
   main { flex: 1; overflow-y: auto; padding: 24px 26px 32px; min-width: 0; }

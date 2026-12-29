@@ -12,7 +12,15 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { ChannelManager } from '@pinobot/adapters';
-import { ChatProvider, PinoAgentRuntime, PinoSqliteStore, SocialCoordinator } from '@pinobot/core';
+import {
+  ChatProvider,
+  GroupModerationEngine,
+  MemePickerService,
+  PinoAgentRuntime,
+  PinoSqliteStore,
+  ProactiveDirectScheduler,
+  SocialCoordinator,
+} from '@pinobot/core';
 import { PluginHost, PluginMarketplaceClient } from '@pinobot/plugin-host';
 import { LocalFileSandbox, createFileSandboxTools, createReadWebpageTool, createWebSearchTool } from '@pinobot/tools';
 import { PinoConfigStore, PinoLogBuffer, createDemoLlmCaller, createWebUiServer } from '@pinobot/webui';
@@ -92,7 +100,7 @@ export class PinoDesktopController {
     preloadPath?: string;
   }) {
     this.bindings = options.bindings;
-    this.version = options.version || '0.5.0';
+    this.version = options.version || '0.6.0';
     this.registryLocation = options.registryLocation || path.resolve(__dirname, '..', '..', '..', 'marketplace-sample', 'registry.json');
     this.preloadPath = options.preloadPath || path.join(__dirname, 'preload.js');
   }
@@ -151,6 +159,8 @@ export class PinoDesktopController {
     });
     const initCfg = configStore.getInternalConfig();
     const logBuffer = new PinoLogBuffer(1000);
+    const moderationEngine = new GroupModerationEngine({ store, policy: initCfg.moderation });
+    const memePicker = new MemePickerService({ policy: initCfg.meme });
     coordinator = new SocialCoordinator({
       store,
       runtime,
@@ -160,10 +170,25 @@ export class PinoDesktopController {
         || initCfg.channels.dingtalk.proactiveInGroup
         || initCfg.channels.feishu.proactiveInGroup
         || initCfg.channels.qqOneBot.proactiveInGroup,
+      moderation: moderationEngine,
+      memePicker,
     });
     coordinator.updateSocialPolicy(initCfg.social);
     coordinator.setGroupOverrides(initCfg.groupOverrides);
     const channelManager = new ChannelManager(coordinator);
+    const proactiveScheduler = new ProactiveDirectScheduler({
+      store,
+      getAdapter: (ch) => channelManager.getAdapters().find((a) => a.channel === ch),
+      llm: (req) => {
+        const cfg = configStore.getInternalConfig().llm;
+        if (cfg.mode === 'live' && cfg.apiKey) {
+          return new ChatProvider({ provider: cfg.provider, baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, model: cfg.model }).chat(req);
+        }
+        return demoLlm(req);
+      },
+      getPersona: () => configStore.getInternalConfig().llm.systemPrompt,
+      config: initCfg.proactiveDirect,
+    });
     const server = createWebUiServer({
       store,
       sandbox,
@@ -172,6 +197,7 @@ export class PinoDesktopController {
       marketplace,
       channelManager,
       coordinator,
+      proactiveScheduler,
       logBuffer,
       version: this.version,
     });
@@ -183,6 +209,7 @@ export class PinoDesktopController {
       feishu: chCfg.feishu,
       qqOneBot: chCfg.qqOneBot,
     });
+    proactiveScheduler.start();
     logBuffer.info('desktop', `PinoBot 桌面壳 v${this.version} 启动完成`);
 
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

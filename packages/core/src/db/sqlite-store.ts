@@ -17,6 +17,8 @@ import type {
   MemoryChannel,
   MemoryRecord,
   MemoryScopeKind,
+  ModerationBlacklistEntry,
+  ModerationWordRule,
   MonitorChannelStat,
   MonitorConversationStat,
   MonitorDailyBucket,
@@ -204,11 +206,35 @@ CREATE TABLE IF NOT EXISTS plugin_states (
   updated_at      INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS moderation_rules (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel         TEXT NOT NULL DEFAULT 'global',
+  scope_id        TEXT NOT NULL DEFAULT 'global',
+  keyword         TEXT NOT NULL,
+  score           INTEGER NOT NULL DEFAULT 100,
+  active          INTEGER NOT NULL DEFAULT 1,
+  created_at      INTEGER NOT NULL,
+  UNIQUE(channel, scope_id, keyword)
+);
+
+CREATE TABLE IF NOT EXISTS moderation_blacklist (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel         TEXT NOT NULL DEFAULT 'global',
+  scope_id        TEXT NOT NULL DEFAULT 'global',
+  user_id         TEXT NOT NULL,
+  reason          TEXT,
+  active          INTEGER NOT NULL DEFAULT 1,
+  created_at      INTEGER NOT NULL,
+  UNIQUE(channel, scope_id, user_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_agent_steps_run_id ON agent_steps(run_id);
 CREATE INDEX IF NOT EXISTS idx_approval_tickets_run_id ON approval_tickets(run_id);
 CREATE INDEX IF NOT EXISTS idx_approval_tickets_status ON approval_tickets(status);
 CREATE INDEX IF NOT EXISTS idx_trash_items_grant_status ON trash_items(grant_id, status);
 CREATE INDEX IF NOT EXISTS idx_agent_runs_started_at ON agent_runs(started_at);
+CREATE INDEX IF NOT EXISTS idx_mod_rules_scope ON moderation_rules(channel, scope_id, active);
+CREATE INDEX IF NOT EXISTS idx_mod_blacklist_scope ON moderation_blacklist(channel, scope_id, active);
 `;
 
 export class PinoSqliteStore {
@@ -1172,5 +1198,149 @@ export class PinoSqliteStore {
   deleteScheduledTasksByPlugin(pluginId: string): number {
     const res = this.db.prepare(`DELETE FROM scheduled_tasks WHERE owner_plugin = ?`).run(pluginId);
     return res.changes;
+  }
+
+  // ==================== Moderation Rules & Blacklist ====================
+
+  upsertModerationRule(input: {
+    channel?: MemoryChannel;
+    scopeId?: string;
+    keyword: string;
+    score?: number;
+    active?: boolean;
+    now?: number;
+  }): ModerationWordRule {
+    const channel: MemoryChannel = input.channel || 'global';
+    const scopeId = String(input.scopeId || 'global').trim() || 'global';
+    const keyword = String(input.keyword || '').trim();
+    const score = Math.max(1, Math.min(1000, Math.floor(Number(input.score ?? 100))));
+    const active = input.active !== false ? 1 : 0;
+    const now = input.now ?? Date.now();
+    this.db.prepare(`
+      INSERT INTO moderation_rules (channel, scope_id, keyword, score, active, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(channel, scope_id, keyword) DO UPDATE SET
+        score = excluded.score,
+        active = excluded.active
+    `).run(channel, scopeId, keyword, score, active, now);
+    const row = this.db
+      .prepare(`SELECT * FROM moderation_rules WHERE channel = ? AND scope_id = ? AND keyword = ?`)
+      .get(channel, scopeId, keyword);
+    return {
+      id: Number(row.id),
+      channel: String(row.channel) as MemoryChannel,
+      scopeId: String(row.scope_id),
+      keyword: String(row.keyword),
+      score: Number(row.score),
+      active: Number(row.active) === 1,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  listModerationRules(filter?: { channel?: string; scopeId?: string; includeGlobal?: boolean; activeOnly?: boolean }): ModerationWordRule[] {
+    const where: string[] = [];
+    const params: any[] = [];
+    if (filter?.activeOnly !== false) where.push('active = 1');
+    if (filter?.channel && filter.includeGlobal) {
+      where.push('(channel = ? OR channel = ?)');
+      params.push(filter.channel, 'global');
+    } else if (filter?.channel) {
+      where.push('channel = ?');
+      params.push(filter.channel);
+    }
+    if (filter?.scopeId && filter.includeGlobal) {
+      where.push('(scope_id = ? OR scope_id = ?)');
+      params.push(filter.scopeId, 'global');
+    } else if (filter?.scopeId) {
+      where.push('scope_id = ?');
+      params.push(filter.scopeId);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = this.db.prepare(`SELECT * FROM moderation_rules ${whereSql} ORDER BY score DESC, id DESC`).all(...params);
+    return rows.map((r: any) => ({
+      id: Number(r.id),
+      channel: String(r.channel) as MemoryChannel,
+      scopeId: String(r.scope_id),
+      keyword: String(r.keyword),
+      score: Number(r.score),
+      active: Number(r.active) === 1,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  deleteModerationRule(id: number): boolean {
+    const res = this.db.prepare(`DELETE FROM moderation_rules WHERE id = ?`).run(id);
+    return res.changes > 0;
+  }
+
+  upsertBlacklist(input: {
+    channel?: MemoryChannel;
+    scopeId?: string;
+    userId: string;
+    reason?: string;
+    active?: boolean;
+    now?: number;
+  }): ModerationBlacklistEntry {
+    const channel: MemoryChannel = input.channel || 'global';
+    const scopeId = String(input.scopeId || 'global').trim() || 'global';
+    const userId = String(input.userId || '').trim();
+    const reason = input.reason ? String(input.reason).trim() : null;
+    const active = input.active !== false ? 1 : 0;
+    const now = input.now ?? Date.now();
+    this.db.prepare(`
+      INSERT INTO moderation_blacklist (channel, scope_id, user_id, reason, active, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(channel, scope_id, user_id) DO UPDATE SET
+        reason = excluded.reason,
+        active = excluded.active
+    `).run(channel, scopeId, userId, reason, active, now);
+    const row = this.db
+      .prepare(`SELECT * FROM moderation_blacklist WHERE channel = ? AND scope_id = ? AND user_id = ?`)
+      .get(channel, scopeId, userId);
+    return {
+      id: Number(row.id),
+      channel: String(row.channel) as MemoryChannel,
+      scopeId: String(row.scope_id),
+      userId: String(row.user_id),
+      reason: row.reason ? String(row.reason) : undefined,
+      active: Number(row.active) === 1,
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  listBlacklist(filter?: { channel?: string; scopeId?: string; includeGlobal?: boolean; activeOnly?: boolean }): ModerationBlacklistEntry[] {
+    const where: string[] = [];
+    const params: any[] = [];
+    if (filter?.activeOnly !== false) where.push('active = 1');
+    if (filter?.channel && filter.includeGlobal) {
+      where.push('(channel = ? OR channel = ?)');
+      params.push(filter.channel, 'global');
+    } else if (filter?.channel) {
+      where.push('channel = ?');
+      params.push(filter.channel);
+    }
+    if (filter?.scopeId && filter.includeGlobal) {
+      where.push('(scope_id = ? OR scope_id = ?)');
+      params.push(filter.scopeId, 'global');
+    } else if (filter?.scopeId) {
+      where.push('scope_id = ?');
+      params.push(filter.scopeId);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = this.db.prepare(`SELECT * FROM moderation_blacklist ${whereSql} ORDER BY id DESC`).all(...params);
+    return rows.map((r: any) => ({
+      id: Number(r.id),
+      channel: String(r.channel) as MemoryChannel,
+      scopeId: String(r.scope_id),
+      userId: String(r.user_id),
+      reason: r.reason ? String(r.reason) : undefined,
+      active: Number(r.active) === 1,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  deleteBlacklist(id: number): boolean {
+    const res = this.db.prepare(`DELETE FROM moderation_blacklist WHERE id = ?`).run(id);
+    return res.changes > 0;
   }
 }
