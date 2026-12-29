@@ -1,17 +1,27 @@
 /**
- * PinoBot WebUI 后端 HTTP API 路由（基于原生 node:http，零第三方 Web 框架）。
+ * PinoBot WebUI 后端 HTTP API 路由（原生 node:http，零第三方 Web 框架）。
+ * 覆盖 M1~M4 全部能力：对话与审批、授权目录与快照、回收站三策略回滚、
+ * 通道配置与状态、长期记忆、worker_threads 插件管理、工坊对话与静态市场。
  */
 
 import * as http from 'node:http';
 import * as crypto from 'node:crypto';
+import type { ChannelManager } from '@pinobot/adapters';
 import {
   ChatProvider,
   PinoAgentRuntime,
   type LlmCaller,
+  type MemoryScopeKind,
   type PinoSqliteStore,
   type ToolOrigin,
   type TrashRestoreConflictStrategy,
 } from '@pinobot/core';
+import {
+  PluginBuilderService,
+  type PluginHost,
+  type PluginMarketplaceClient,
+  type PluginPermission,
+} from '@pinobot/plugin-host';
 import {
   createFileSandboxTools,
   createReadWebpageTool,
@@ -19,18 +29,21 @@ import {
   type LocalFileSandbox,
 } from '@pinobot/tools';
 import type { PinoConfigStore } from './config-store';
-import { createDemoLlmCaller } from './demo-llm';
+import { createDemoBuilderLlmCaller, createDemoLlmCaller } from './demo-llm';
 import { renderWebUiHtml } from './ui-page';
 
-const MAX_BODY_BYTES = 1024 * 1024; // 1MB
+const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5MB（支持本地 .zip 插件包导入）
 
 export interface WebUiServerOptions {
   store: PinoSqliteStore;
   sandbox: LocalFileSandbox;
   configStore: PinoConfigStore;
   version?: string;
-  /** 可选注入自定义 LLM 调用器（供集成测试使用） */
+  pluginHost?: PluginHost;
+  marketplace?: PluginMarketplaceClient;
+  channelManager?: ChannelManager;
   llmOverride?: LlmCaller;
+  builderLlmOverride?: LlmCaller;
 }
 
 function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
@@ -42,7 +55,7 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
   res.end(body);
 }
 
-function readJsonBody(req: http.IncomingMessage): Promise<any> {
+function readRawBody(req: http.IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -50,23 +63,26 @@ function readJsonBody(req: http.IncomingMessage): Promise<any> {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
       if (total > MAX_BODY_BYTES) {
-        reject(new Error('请求体超过 1MB 上限'));
+        reject(new Error('请求体超过 5MB 上限'));
         req.destroy();
         return;
       }
       chunks.push(buf);
     });
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) return resolve({});
-      try {
-        resolve(JSON.parse(raw));
-      } catch {
-        reject(new Error('请求体不是合法 JSON'));
-      }
-    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<any> {
+  const buf = await readRawBody(req);
+  const raw = buf.toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error('请求体不是合法 JSON');
+  }
 }
 
 function safeTokenEquals(a: string, b: string): boolean {
@@ -83,14 +99,16 @@ function extractToken(req: http.IncomingMessage): string {
 }
 
 export function createWebUiServer(options: WebUiServerOptions): http.Server {
-  const { store, sandbox, configStore } = options;
-  const version = options.version || '0.1.0';
+  const { store, sandbox, configStore, pluginHost, marketplace, channelManager } = options;
+  const version = options.version || '0.4.0';
   const demoLlm = createDemoLlmCaller(() => store.listGrants()[0]?.realPath ?? null);
+  const demoBuilderLlm = createDemoBuilderLlmCaller();
 
   const buildTools = () => [
     ...createFileSandboxTools(sandbox),
     createWebSearchTool(),
     createReadWebpageTool(),
+    ...(pluginHost ? pluginHost.getAgentTools() : []),
   ];
 
   const resolveLlm: LlmCaller = (req) => {
@@ -108,6 +126,21 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
     return demoLlm(req);
   };
 
+  const resolveBuilderLlm: LlmCaller = (req) => {
+    if (options.builderLlmOverride) return options.builderLlmOverride(req);
+    const cfg = configStore.getInternalConfig().llm;
+    if (cfg.mode === 'live' && cfg.apiKey) {
+      const provider = new ChatProvider({
+        provider: cfg.provider,
+        baseUrl: cfg.baseUrl,
+        apiKey: cfg.apiKey,
+        model: cfg.model,
+      });
+      return provider.chat(req);
+    }
+    return demoBuilderLlm(req);
+  };
+
   const makeRuntime = () => new PinoAgentRuntime({
     store,
     llm: resolveLlm,
@@ -116,12 +149,20 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
     dailyTokenLimit: configStore.getInternalConfig().llm.dailyTokenLimit,
   });
 
+  const applyChannelConfig = async () => {
+    if (!channelManager) return [];
+    const ch = configStore.getInternalConfig().channels;
+    return channelManager.applyConfig({
+      dingtalk: ch.dingtalk,
+      feishu: ch.feishu,
+    });
+  };
+
   return http.createServer(async (req, res) => {
     const method = (req.method || 'GET').toUpperCase();
     const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = urlObj.pathname;
 
-    // 静态单页控制台（不回传任何密钥）
     if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
       const html = renderWebUiHtml(version);
       res.writeHead(200, {
@@ -137,7 +178,6 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
       return;
     }
 
-    // 仅 /api/auth/check 豁免 Token 校验，其余 /api/* 在配置了 adminToken 时强制鉴权
     const adminToken = configStore.getInternalConfig().security.adminToken;
     if (pathname === '/api/auth/check' && method === 'GET') {
       const provided = extractToken(req);
@@ -167,11 +207,12 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
           mode: cfg.mode === 'live' && cfg.apiKey ? 'live' : 'demo',
           grantCount: store.listGrants().length,
           pendingTicketCount: store.listTickets('pending').length,
+          pluginCount: pluginHost ? pluginHost.listPlugins().length : 0,
         });
         return;
       }
 
-      // 2. 配置读取（脱敏）与更新
+      // 2. 配置读取（严格脱敏）与更新
       if (pathname === '/api/config') {
         if (method === 'GET') {
           sendJson(res, 200, { ok: true, config: configStore.getPublicConfig() });
@@ -182,13 +223,61 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
           const updated = configStore.update({
             llm: body?.llm,
             security: body?.security,
+            channels: body?.channels,
           });
           sendJson(res, 200, { ok: true, config: updated });
           return;
         }
       }
 
-      // 3. 授权目录管理
+      // 3. 通道状态与热重连
+      if (pathname === '/api/channels/status' && method === 'GET') {
+        const ch = configStore.getPublicConfig().channels;
+        const statuses = channelManager
+          ? channelManager.getStatuses()
+          : [
+              { channel: 'dingtalk', enabled: ch.dingtalk.enabled, configured: Boolean(ch.dingtalk.clientId && ch.dingtalk.hasClientSecret), status: 'disconnected', lastError: '' },
+              { channel: 'feishu', enabled: ch.feishu.enabled, configured: Boolean(ch.feishu.appId && ch.feishu.hasAppSecret), status: 'disconnected', lastError: '' },
+            ];
+        sendJson(res, 200, { ok: true, channels: statuses });
+        return;
+      }
+      if (pathname === '/api/channels/reconnect' && method === 'POST') {
+        const statuses = await applyChannelConfig();
+        sendJson(res, 200, { ok: true, channels: statuses });
+        return;
+      }
+
+      // 4. 长期记忆管理
+      if (pathname === '/api/memories' && method === 'GET') {
+        sendJson(res, 200, { ok: true, memories: store.listMemories({ limit: 200 }) });
+        return;
+      }
+      if (pathname === '/api/memories' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const content = String(body?.content || '').trim();
+        if (!content) {
+          sendJson(res, 400, { ok: false, error: '记忆内容不能为空' });
+          return;
+        }
+        const scopeKind: MemoryScopeKind = body?.scopeKind === 'group' || body?.scopeKind === 'user' ? body.scopeKind : 'global';
+        const memory = store.upsertMemory({
+          scopeKind,
+          scopeId: String(body?.scopeId || 'global'),
+          category: String(body?.category || 'fact'),
+          content,
+        });
+        sendJson(res, 200, { ok: true, memory });
+        return;
+      }
+      const memDelMatch = /^\/api\/memories\/(\d+)$/.exec(pathname);
+      if (memDelMatch && method === 'DELETE') {
+        const removed = store.deleteMemory(Number(memDelMatch[1]));
+        sendJson(res, removed ? 200 : 404, { ok: removed });
+        return;
+      }
+
+      // 5. 授权目录管理
       if (pathname === '/api/grants' && method === 'GET') {
         sendJson(res, 200, { ok: true, grants: store.listGrants() });
         return;
@@ -220,7 +309,7 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
         return;
       }
 
-      // 4. 对话执行入口
+      // 6. 对话执行入口
       if (pathname === '/api/chat' && method === 'POST') {
         const body = await readJsonBody(req);
         const text = String(body?.text || '').trim();
@@ -253,7 +342,7 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
         return;
       }
 
-      // 5. 审批单查询与决定（断点恢复）
+      // 7. 审批单查询与决定（断点恢复）
       if (pathname === '/api/tickets' && method === 'GET') {
         const statusParam = urlObj.searchParams.get('status') || undefined;
         const tickets = store.listTickets(statusParam as any, 100);
@@ -277,7 +366,7 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
         return;
       }
 
-      // 6. 回收站浏览、冲突安全回滚与彻底清理
+      // 8. 回收站浏览、冲突安全回滚与彻底清理
       if (pathname === '/api/trash' && method === 'GET') {
         const grantId = urlObj.searchParams.get('grantId') || undefined;
         const includeResolved = urlObj.searchParams.get('includeResolved') === 'true';
@@ -304,7 +393,7 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
         return;
       }
 
-      // 7. 文件快照列表与一键撤销
+      // 9. 文件快照列表与一键撤销
       if (pathname === '/api/snapshots' && method === 'GET') {
         sendJson(res, 200, { ok: true, snapshots: store.listSnapshots(80) });
         return;
@@ -317,7 +406,111 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
         return;
       }
 
-      // 8. Trace 运行列表与详情回放
+      // 10. 插件宿主管理（worker_threads）
+      if (pathname === '/api/plugins' && method === 'GET') {
+        sendJson(res, 200, { ok: true, plugins: pluginHost ? pluginHost.listPlugins() : [] });
+        return;
+      }
+      if (pathname === '/api/plugins/import-zip' && method === 'POST') {
+        if (!marketplace) {
+          sendJson(res, 400, { ok: false, error: '当前未挂载插件市场服务' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const base64 = String(body?.base64 || '').trim();
+        if (!base64) {
+          sendJson(res, 400, { ok: false, error: '缺少 base64 ZIP 内容' });
+          return;
+        }
+        const plugin = await marketplace.installZipBuffer(Buffer.from(base64, 'base64'), 'local-zip');
+        sendJson(res, 200, { ok: true, plugin });
+        return;
+      }
+      const plugToggle = /^\/api\/plugins\/([^/]+)\/toggle$/.exec(pathname);
+      if (plugToggle && method === 'POST') {
+        if (!pluginHost) return sendJson(res, 400, { ok: false, error: '未挂载 PluginHost' });
+        const id = decodeURIComponent(plugToggle[1]);
+        const body = await readJsonBody(req);
+        const plugin = await pluginHost.setPluginEnabled(id, Boolean(body?.enabled));
+        sendJson(res, 200, { ok: true, plugin });
+        return;
+      }
+      const plugReload = /^\/api\/plugins\/([^/]+)\/reload$/.exec(pathname);
+      if (plugReload && method === 'POST') {
+        if (!pluginHost) return sendJson(res, 400, { ok: false, error: '未挂载 PluginHost' });
+        const id = decodeURIComponent(plugReload[1]);
+        const plugin = await pluginHost.reloadPlugin(id);
+        sendJson(res, 200, { ok: true, plugin });
+        return;
+      }
+      const plugSnaps = /^\/api\/plugins\/([^/]+)\/snapshots$/.exec(pathname);
+      if (plugSnaps && method === 'GET') {
+        if (!pluginHost) return sendJson(res, 200, { ok: true, snapshots: [] });
+        const id = decodeURIComponent(plugSnaps[1]);
+        sendJson(res, 200, { ok: true, snapshots: pluginHost.listSnapshots(id) });
+        return;
+      }
+      const plugRollback = /^\/api\/plugins\/([^/]+)\/rollback$/.exec(pathname);
+      if (plugRollback && method === 'POST') {
+        if (!pluginHost) return sendJson(res, 400, { ok: false, error: '未挂载 PluginHost' });
+        const id = decodeURIComponent(plugRollback[1]);
+        const body = await readJsonBody(req);
+        const plugin = await pluginHost.rollbackSnapshot(id, String(body?.snapshotId || ''));
+        sendJson(res, 200, { ok: true, plugin });
+        return;
+      }
+      const plugExport = /^\/api\/plugins\/([^/]+)\/export$/.exec(pathname);
+      if (plugExport && method === 'GET') {
+        if (!marketplace) return sendJson(res, 400, { ok: false, error: '未挂载插件市场服务' });
+        const id = decodeURIComponent(plugExport[1]);
+        const exported = marketplace.exportPluginZip(id);
+        res.writeHead(200, {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': `attachment; filename="${exported.fileName}"`,
+          'X-Pinobot-Sha256': exported.sha256,
+        });
+        res.end(exported.buffer);
+        return;
+      }
+
+      // 11. 插件工坊对话窗（Builder Chat）
+      if (pathname === '/api/builder/chat' && method === 'POST') {
+        if (!pluginHost) return sendJson(res, 400, { ok: false, error: '未挂载 PluginHost' });
+        const body = await readJsonBody(req);
+        const text = String(body?.text || '').trim();
+        if (!text) return sendJson(res, 400, { ok: false, error: 'text 不能为空' });
+        const builder = new PluginBuilderService({ store, host: pluginHost, llm: resolveBuilderLlm });
+        const outcome = await builder.runChat({ userText: text, origin: 'builder' });
+        sendJson(res, 200, {
+          ok: true,
+          ...outcome,
+          plugins: pluginHost.listPlugins(),
+          steps: store.listSteps(outcome.runId),
+        });
+        return;
+      }
+
+      // 12. 静态插件市场
+      if (pathname === '/api/marketplace/catalog' && method === 'GET') {
+        if (!marketplace) {
+          sendJson(res, 200, { ok: true, catalog: { version: 1, updatedAt: '', plugins: [] } });
+          return;
+        }
+        const catalog = await marketplace.fetchCatalog();
+        sendJson(res, 200, { ok: true, catalog });
+        return;
+      }
+      if (pathname === '/api/marketplace/install' && method === 'POST') {
+        if (!marketplace) return sendJson(res, 400, { ok: false, error: '未挂载插件市场服务' });
+        const body = await readJsonBody(req);
+        const pluginId = String(body?.pluginId || '').trim();
+        const confirmedPermissions = (Array.isArray(body?.confirmedPermissions) ? body.confirmedPermissions : []) as PluginPermission[];
+        const resInstall = await marketplace.installFromRegistry(pluginId, { confirmedPermissions });
+        sendJson(res, 200, { ok: true, ...resInstall });
+        return;
+      }
+
+      // 13. Trace 运行列表与详情回放
       if (pathname === '/api/runs' && method === 'GET') {
         sendJson(res, 200, { ok: true, runs: store.listRuns(60) });
         return;

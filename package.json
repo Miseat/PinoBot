@@ -1,16 +1,18 @@
 {
   "name": "pinobot-monorepo",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.4.0",
   "description": "PinoBot — 跨平台拟人化 AI Agent（pnpm Monorepo）",
   "engines": {
     "node": ">=22.5.0"
   },
   "scripts": {
-    "build": "pnpm --filter @pinobot/core build && pnpm --filter @pinobot/tools build && pnpm --filter @pinobot/webui build && pnpm --filter @pinobot/server build",
+    "build": "pnpm --filter @pinobot/core build && pnpm --filter @pinobot/tools build && pnpm --filter @pinobot/adapters build && pnpm --filter @pinobot/plugin-host build && pnpm --filter @pinobot/webui build && pnpm --filter @pinobot/server build && pnpm --filter @pinobot/desktop build",
     "start": "pnpm --filter @pinobot/server start",
-    "clean": "node -e \"const fs=require('node:fs');for(const p of ['packages/core/dist','packages/tools/dist','packages/webui/dist','apps/server/dist'])fs.rmSync(p,{recursive:true,force:true})\"",
-    "test": "node --no-warnings --test \"packages/core/test/*.test.mjs\" \"packages/tools/test/*.test.mjs\" \"packages/webui/test/*.test.mjs\""
+    "clean": "node -e \"const fs=require('node:fs');for(const p of ['packages/core/dist','packages/tools/dist','packages/adapters/dist','packages/plugin-host/dist','packages/webui/dist','apps/server/dist','apps/desktop/dist'])fs.rmSync(p,{recursive:true,force:true})\"",
+    "test": "node --no-warnings --test \"packages/core/test/*.test.mjs\" \"packages/tools/test/*.test.mjs\" \"packages/adapters/test/*.test.mjs\" \"packages/plugin-host/test/*.test.mjs\" \"packages/webui/test/*.test.mjs\" \"apps/desktop/test/*.test.mjs\"",
+    "eval": "node --no-warnings ops/run-eval.mjs",
+    "backup": "node --no-warnings ops/backup-sqlite.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

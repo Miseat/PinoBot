@@ -1,0 +1,21 @@
+services:
+  pinobot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: pinobot-server
+    restart: unless-stopped
+    ports:
+      # 建议仅监听本机回环并配合 Nginx/Caddy HTTPS 反代；公网暴露前务必配置 adminToken
+      - "127.0.0.1:3210:3210"
+    environment:
+      - PINOBOT_HOST=0.0.0.0
+      - PINOBOT_PORT=3210
+      - PINOBOT_DATA_DIR=/app/data
+      - PINOBOT_SECRETS_DIR=/app/secrets
+      - PINOBOT_PLUGINS_DIR=/app/user-plugins
+    volumes:
+      - ./data:/app/data
+      - ./secrets:/app/secrets
+      - ./user-plugins:/app/user-plugins
+      - ./workspaces:/app/workspaces

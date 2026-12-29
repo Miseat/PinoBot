@@ -2,8 +2,8 @@
  * PinoBot 本地安全配置存储（secrets/config.json）。
  *
  * 硬规则：
- * - 任何对外的 public 配置接口绝不回传明文 apiKey / adminToken；
- * - 更新时若 apiKey/adminToken 留空或为脱敏掩码值，保留原明文不被误覆盖。
+ * - 任何对外的 public 配置接口绝不回传明文 apiKey / adminToken / clientSecret / appSecret；
+ * - 更新时若密钥留空或为脱敏掩码值（含 ****），保留原明文不被误覆盖。
  */
 
 import * as fs from 'node:fs';
@@ -23,9 +23,33 @@ export interface PinoSecurityConfig {
   adminToken: string;
 }
 
+export interface PinoDingTalkConfig {
+  enabled: boolean;
+  clientId: string;
+  clientSecret: string;
+  robotCode: string;
+  ownerUserIds: string[];
+  cardTemplateId: string;
+  proactiveInGroup: boolean;
+}
+
+export interface PinoFeishuConfig {
+  enabled: boolean;
+  appId: string;
+  appSecret: string;
+  ownerOpenIds: string[];
+  proactiveInGroup: boolean;
+}
+
+export interface PinoChannelsConfig {
+  dingtalk: PinoDingTalkConfig;
+  feishu: PinoFeishuConfig;
+}
+
 export interface PinoAppConfig {
   llm: PinoLlmConfig;
   security: PinoSecurityConfig;
+  channels: PinoChannelsConfig;
 }
 
 export interface PublicPinoConfig {
@@ -41,6 +65,26 @@ export interface PublicPinoConfig {
   };
   security: {
     hasAdminToken: boolean;
+  };
+  channels: {
+    dingtalk: {
+      enabled: boolean;
+      clientId: string;
+      hasClientSecret: boolean;
+      clientSecretMasked: string;
+      robotCode: string;
+      ownerUserIds: string[];
+      cardTemplateId: string;
+      proactiveInGroup: boolean;
+    };
+    feishu: {
+      enabled: boolean;
+      appId: string;
+      hasAppSecret: boolean;
+      appSecretMasked: string;
+      ownerOpenIds: string[];
+      proactiveInGroup: boolean;
+    };
   };
 }
 
@@ -63,6 +107,24 @@ function defaultConfig(): PinoAppConfig {
     security: {
       adminToken: '',
     },
+    channels: {
+      dingtalk: {
+        enabled: false,
+        clientId: '',
+        clientSecret: '',
+        robotCode: '',
+        ownerUserIds: [],
+        cardTemplateId: '',
+        proactiveInGroup: false,
+      },
+      feishu: {
+        enabled: false,
+        appId: '',
+        appSecret: '',
+        ownerOpenIds: [],
+        proactiveInGroup: false,
+      },
+    },
   };
 }
 
@@ -71,6 +133,21 @@ export function maskSecret(value: string): string {
   if (!s) return '';
   if (s.length <= 6) return '****';
   return `${s.slice(0, 3)}****${s.slice(-4)}`;
+}
+
+function normalizeIdList(val: unknown): string[] {
+  if (Array.isArray(val)) return val.map((x) => String(x || '').trim()).filter(Boolean);
+  if (typeof val === 'string') return val.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
+  return [];
+}
+
+function applySecretPatch(current: string, incoming: unknown, clearFlag?: boolean): string {
+  if (clearFlag) return '';
+  if (typeof incoming !== 'string') return current;
+  const candidate = incoming.trim();
+  if (!candidate) return current;
+  if (candidate === maskSecret(current) || candidate.includes('****')) return current;
+  return candidate;
 }
 
 export class PinoConfigStore {
@@ -89,6 +166,8 @@ export class PinoConfigStore {
       const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
       const llm = raw?.llm || {};
       const sec = raw?.security || {};
+      const dt = raw?.channels?.dingtalk || {};
+      const fsCfg = raw?.channels?.feishu || {};
       return {
         llm: {
           mode: llm.mode === 'live' ? 'live' : 'demo',
@@ -101,6 +180,24 @@ export class PinoConfigStore {
         },
         security: {
           adminToken: String(sec.adminToken ?? '').trim(),
+        },
+        channels: {
+          dingtalk: {
+            enabled: dt.enabled === true,
+            clientId: String(dt.clientId ?? '').trim(),
+            clientSecret: String(dt.clientSecret ?? '').trim(),
+            robotCode: String(dt.robotCode ?? '').trim(),
+            ownerUserIds: normalizeIdList(dt.ownerUserIds),
+            cardTemplateId: String(dt.cardTemplateId ?? '').trim(),
+            proactiveInGroup: dt.proactiveInGroup === true,
+          },
+          feishu: {
+            enabled: fsCfg.enabled === true,
+            appId: String(fsCfg.appId ?? '').trim(),
+            appSecret: String(fsCfg.appSecret ?? '').trim(),
+            ownerOpenIds: normalizeIdList(fsCfg.ownerOpenIds),
+            proactiveInGroup: fsCfg.proactiveInGroup === true,
+          },
         },
       };
     } catch {
@@ -117,10 +214,16 @@ export class PinoConfigStore {
     return {
       llm: { ...this.config.llm },
       security: { ...this.config.security },
+      channels: {
+        dingtalk: { ...this.config.channels.dingtalk, ownerUserIds: [...this.config.channels.dingtalk.ownerUserIds] },
+        feishu: { ...this.config.channels.feishu, ownerOpenIds: [...this.config.channels.feishu.ownerOpenIds] },
+      },
     };
   }
 
   getPublicConfig(): PublicPinoConfig {
+    const dt = this.config.channels.dingtalk;
+    const fsCfg = this.config.channels.feishu;
     return {
       llm: {
         mode: this.config.llm.mode,
@@ -135,12 +238,36 @@ export class PinoConfigStore {
       security: {
         hasAdminToken: Boolean(this.config.security.adminToken),
       },
+      channels: {
+        dingtalk: {
+          enabled: dt.enabled,
+          clientId: dt.clientId,
+          hasClientSecret: Boolean(dt.clientSecret),
+          clientSecretMasked: maskSecret(dt.clientSecret),
+          robotCode: dt.robotCode,
+          ownerUserIds: [...dt.ownerUserIds],
+          cardTemplateId: dt.cardTemplateId,
+          proactiveInGroup: dt.proactiveInGroup,
+        },
+        feishu: {
+          enabled: fsCfg.enabled,
+          appId: fsCfg.appId,
+          hasAppSecret: Boolean(fsCfg.appSecret),
+          appSecretMasked: maskSecret(fsCfg.appSecret),
+          ownerOpenIds: [...fsCfg.ownerOpenIds],
+          proactiveInGroup: fsCfg.proactiveInGroup,
+        },
+      },
     };
   }
 
   update(patch: {
     llm?: Partial<PinoLlmConfig> & { clearApiKey?: boolean };
     security?: { adminToken?: string; clearAdminToken?: boolean };
+    channels?: {
+      dingtalk?: Partial<PinoDingTalkConfig> & { clearClientSecret?: boolean };
+      feishu?: Partial<PinoFeishuConfig> & { clearAppSecret?: boolean };
+    };
   }): PublicPinoConfig {
     if (patch.llm) {
       const next = { ...this.config.llm };
@@ -156,15 +283,7 @@ export class PinoConfigStore {
       if (typeof patch.llm.systemPrompt === 'string' && patch.llm.systemPrompt.trim()) {
         next.systemPrompt = patch.llm.systemPrompt.trim();
       }
-      if (patch.llm.clearApiKey) {
-        next.apiKey = '';
-      } else if (typeof patch.llm.apiKey === 'string') {
-        const candidate = patch.llm.apiKey.trim();
-        const currentMasked = maskSecret(this.config.llm.apiKey);
-        if (candidate && candidate !== currentMasked && !candidate.includes('****')) {
-          next.apiKey = candidate;
-        }
-      }
+      next.apiKey = applySecretPatch(next.apiKey, patch.llm.apiKey, patch.llm.clearApiKey);
       this.config.llm = next;
     }
 
@@ -176,6 +295,32 @@ export class PinoConfigStore {
         nextSec.adminToken = patch.security.adminToken.trim();
       }
       this.config.security = nextSec;
+    }
+
+    if (patch.channels?.dingtalk) {
+      const cur = this.config.channels.dingtalk;
+      const dtPatch = patch.channels.dingtalk;
+      this.config.channels.dingtalk = {
+        enabled: dtPatch.enabled !== undefined ? Boolean(dtPatch.enabled) : cur.enabled,
+        clientId: dtPatch.clientId !== undefined ? String(dtPatch.clientId).trim() : cur.clientId,
+        clientSecret: applySecretPatch(cur.clientSecret, dtPatch.clientSecret, dtPatch.clearClientSecret),
+        robotCode: dtPatch.robotCode !== undefined ? String(dtPatch.robotCode).trim() : cur.robotCode,
+        ownerUserIds: dtPatch.ownerUserIds !== undefined ? normalizeIdList(dtPatch.ownerUserIds) : cur.ownerUserIds,
+        cardTemplateId: dtPatch.cardTemplateId !== undefined ? String(dtPatch.cardTemplateId).trim() : cur.cardTemplateId,
+        proactiveInGroup: dtPatch.proactiveInGroup !== undefined ? Boolean(dtPatch.proactiveInGroup) : cur.proactiveInGroup,
+      };
+    }
+
+    if (patch.channels?.feishu) {
+      const cur = this.config.channels.feishu;
+      const fsPatch = patch.channels.feishu;
+      this.config.channels.feishu = {
+        enabled: fsPatch.enabled !== undefined ? Boolean(fsPatch.enabled) : cur.enabled,
+        appId: fsPatch.appId !== undefined ? String(fsPatch.appId).trim() : cur.appId,
+        appSecret: applySecretPatch(cur.appSecret, fsPatch.appSecret, fsPatch.clearAppSecret),
+        ownerOpenIds: fsPatch.ownerOpenIds !== undefined ? normalizeIdList(fsPatch.ownerOpenIds) : cur.ownerOpenIds,
+        proactiveInGroup: fsPatch.proactiveInGroup !== undefined ? Boolean(fsPatch.proactiveInGroup) : cur.proactiveInGroup,
+      };
     }
 
     this.saveToDisk();

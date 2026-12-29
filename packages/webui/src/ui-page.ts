@@ -1,6 +1,8 @@
 /**
  * PinoBot 零外部依赖单页 WebUI 管理台（断网 / 内网均可 100% 正常渲染）。
- * 五大模块：对话与内联审批卡片、授权目录与快照回滚、回收站三策略还原、Trace 步骤回放、模型与安全设置。
+ * 八大模块 + 3 分钟新手配置向导：
+ * 1. 对话与审批  2. 授权目录与快照  3. 回收站还原  4. 插件工坊 (Builder Chat)
+ * 5. 插件市场 (SHA-256)  6. 通道与记忆 (钉钉 Stream / 飞书 WS)  7. Trace 回放  8. 模型与安全设置
  */
 
 export function renderWebUiHtml(version: string): string {
@@ -49,8 +51,8 @@ export function renderWebUiHtml(version: string): string {
   }
   .layout { display: flex; flex: 1; min-height: 0; }
   nav {
-    width: 210px; background: var(--panel); border-right: 1px solid var(--border);
-    padding: 14px 10px; display: flex; flex-direction: column; gap: 6px; flex-shrink: 0;
+    width: 220px; background: var(--panel); border-right: 1px solid var(--border);
+    padding: 14px 10px; display: flex; flex-direction: column; gap: 5px; flex-shrink: 0; overflow-y: auto;
   }
   nav button {
     border: 0; background: transparent; text-align: left; padding: 10px 12px; border-radius: 8px;
@@ -87,7 +89,6 @@ export function renderWebUiHtml(version: string): string {
   .field label { font-size: 12px; font-weight: 600; color: #475569; }
   .tab { display: none; }
   .tab.active { display: block; }
-  /* 对话区 */
   .chat-box { display: flex; flex-direction: column; height: calc(100vh - 110px); }
   .chat-messages {
     flex: 1; overflow-y: auto; padding: 14px; background: var(--panel);
@@ -102,258 +103,304 @@ export function renderWebUiHtml(version: string): string {
     align-self: flex-start; width: min(560px, 95%); border: 1px solid #fbbf24; background: #fffbeb;
     border-radius: 10px; padding: 12px 14px;
   }
-  .ticket-card pre {
-    background: #fef3c7; border-radius: 6px; padding: 8px; font-size: 12px; overflow-x: auto; margin: 8px 0;
-  }
+  .ticket-card pre { background: #fef3c7; border-radius: 6px; padding: 8px; font-size: 12px; overflow-x: auto; margin: 8px 0; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
   th { font-size: 12px; color: var(--muted); font-weight: 600; background: #f8fafc; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
   .trace-split { display: grid; grid-template-columns: 320px 1fr; gap: 16px; }
-  .run-item {
-    border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 8px; cursor: pointer;
-    background: #fff;
-  }
+  .run-item { border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 8px; cursor: pointer; background: #fff; }
   .run-item:hover, .run-item.selected { border-color: var(--primary); background: #eff6ff; }
-  .step-item {
-    border-left: 3px solid var(--primary); padding: 8px 12px; margin-bottom: 10px; background: #f8fafc; border-radius: 0 8px 8px 0;
+  .step-item { border-left: 3px solid var(--primary); padding: 8px 12px; margin-bottom: 10px; background: #f8fafc; border-radius: 0 8px 8px 0; }
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45); display: none;
+    align-items: center; justify-content: center; z-index: 999; padding: 20px;
   }
-  .step-item.fail { border-left-color: var(--danger); background: #fef2f2; }
-  .step-item.guard { border-left-color: var(--warn); background: #fffbeb; }
-  .step-item.approval { border-left-color: var(--ok); background: #ecfdf5; }
-  .toast {
-    position: fixed; right: 20px; bottom: 20px; background: #0f172a; color: #fff;
-    padding: 10px 16px; border-radius: 8px; font-size: 13px; display: none; z-index: 99;
-  }
-  @media (max-width: 820px) {
-    .layout { flex-direction: column; }
-    nav { width: 100%; flex-direction: row; overflow-x: auto; }
-    .trace-split, .grid-2 { grid-template-columns: 1fr; }
-  }
+  .modal-backdrop.open { display: flex; }
+  .modal { background: #fff; border-radius: 12px; max-width: 680px; width: 100%; padding: 22px; max-height: 88vh; overflow-y: auto; }
+  .wizard-step { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; background: #f8fafc; }
+  .market-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+  .market-item { border: 1px solid var(--border); border-radius: 10px; padding: 14px; background: #fff; }
+  .perm-tag { display: inline-block; padding: 2px 6px; margin: 2px 4px 2px 0; border-radius: 5px; background: #eff6ff; color: #1d4ed8; font-size: 11px; }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <span>🤖 PinoBot</span>
+    <span>PinoBot</span>
     <span class="badge">v${version}</span>
-    <span id="modeBadge" class="badge demo">演练模式</span>
+    <span id="modeBadge" class="badge demo">离线演练</span>
   </div>
   <div class="header-right">
-    <span id="pendingBadge" class="badge pending" style="display:none">0 待审批</span>
-    <input id="tokenInput" class="token-input" type="password" placeholder="管理密令（若已开启）" />
-    <button class="btn sm" onclick="saveToken()">验证</button>
-    <button class="btn sm" onclick="refreshAll()">刷新</button>
+    <button class="btn sm" onclick="openWizard()">新手 3 分钟向导</button>
+    <input id="adminTokenInput" class="token-input" type="password" placeholder="管理密令（可选）" />
+    <button class="btn sm" onclick="saveTokenAndRefresh()">验证连接</button>
   </div>
 </header>
 
 <div class="layout">
   <nav>
-    <button class="active" data-tab="chat" onclick="switchTab('chat')"><span>💬 对话与审批</span><span id="navTicketCount"></span></button>
-    <button data-tab="grants" onclick="switchTab('grants')"><span>📁 授权目录与快照</span></button>
-    <button data-tab="trash" onclick="switchTab('trash')"><span>🗑️ 回收站</span></button>
-    <button data-tab="trace" onclick="switchTab('trace')"><span>🔍 Trace 回放</span></button>
-    <button data-tab="config" onclick="switchTab('config')"><span>⚙️ 模型与安全设置</span></button>
+    <button class="active" data-tab="chat" onclick="switchTab('chat', this)">
+      <span>对话与审批</span><span id="pendingCountBadge" class="badge pending" style="display:none">0</span>
+    </button>
+    <button data-tab="grants" onclick="switchTab('grants', this)">授权目录与快照</button>
+    <button data-tab="trash" onclick="switchTab('trash', this)">回收站</button>
+    <button data-tab="builder" onclick="switchTab('builder', this)">插件工坊</button>
+    <button data-tab="market" onclick="switchTab('market', this)">插件市场</button>
+    <button data-tab="channels" onclick="switchTab('channels', this)">通道与记忆</button>
+    <button data-tab="trace" onclick="switchTab('trace', this)">Trace 回放</button>
+    <button data-tab="settings" onclick="switchTab('settings', this)">模型与安全设置</button>
   </nav>
 
   <main>
-    <!-- 1. 对话与审批 -->
+    <!-- Tab 1: 对话与审批 -->
     <section id="tab-chat" class="tab active">
       <div class="chat-box">
-        <div class="row" style="margin-bottom:10px; justify-content:space-between;">
-          <div class="row">
-            <label class="muted">模拟来源：</label>
-            <select id="chatOrigin">
-              <option value="local-webui">本机控制台 (local-webui)</option>
-              <option value="owner-direct">主人远程私聊 (owner-direct)</option>
-              <option value="group">群聊 (group · 验证硬禁写删)</option>
+        <div id="chatMessages" class="chat-messages"></div>
+        <div class="card" style="margin:0;padding:10px 12px;">
+          <div class="row" style="margin-bottom:8px;">
+            <label class="muted">模拟身份：</label>
+            <select id="originSelect">
+              <option value="local-webui">本机控制台（local-webui）</option>
+              <option value="owner-direct">钉钉主人私聊（owner-direct）</option>
+              <option value="group">群聊（group · 硬禁写删）</option>
             </select>
+            <button class="btn sm" onclick="quickFill('列目录')">试试列目录</button>
+            <button class="btn sm" onclick="quickFill('查看回收站')">查回收站</button>
+            <button class="btn sm" onclick="quickFill('掷骰子 d20')">掷骰子(需插件)</button>
+            <button class="btn sm" onclick="refreshPendingTickets()">刷新审批单</button>
           </div>
-          <div class="row">
-            <button class="btn sm" onclick="fillChat('列目录')">示例：列目录</button>
-            <button class="btn sm" onclick="fillChat('查看回收站')">示例：查看回收站</button>
-            <button class="btn sm" onclick="clearChatView()">清屏</button>
+          <div class="row" style="flex-wrap:nowrap;">
+            <input id="chatInput" style="flex:1;" placeholder="输入消息或命令，回车发送..." onkeydown="if(event.key==='Enter')sendChat()" />
+            <button class="btn primary" onclick="sendChat()">发送</button>
           </div>
-        </div>
-        <div id="chatMessages" class="chat-messages">
-          <div class="msg bot">你好，我是 PinoBot。可以先在左侧「授权目录与快照」添加一个测试文件夹，然后在这里体验文件查改、软删除审批卡片和回收站还原。</div>
-        </div>
-        <div class="row">
-          <input id="chatInput" style="flex:1" placeholder="输入指令，例如：列目录 / 新建 <路径> 内容: hello / 删除 <路径>" onkeydown="if(event.key==='Enter')sendChat()" />
-          <button class="btn primary" onclick="sendChat()">发送</button>
         </div>
       </div>
     </section>
 
-    <!-- 2. 授权目录与快照 -->
+    <!-- Tab 2: 授权目录与快照 -->
     <section id="tab-grants" class="tab">
       <div class="card">
-        <h2>添加授权工作目录（沙箱白名单）</h2>
-        <p class="muted">AI 只能访问你在此显式登记的目录；系统目录、.ssh、secrets 与数据库文件被硬黑名单永久拒绝。</p>
+        <h2>添加授权工作目录</h2>
         <div class="grid-2">
-          <div class="field"><label>目录名称备注</label><input id="grantLabel" placeholder="例如：测试工作区" /></div>
-          <div class="field"><label>目录绝对路径</label><input id="grantPath" placeholder="例如：D:\\test-workspace" /></div>
+          <div class="field"><label>目录别名</label><input id="grantLabel" placeholder="例如：项目工作区" /></div>
+          <div class="field"><label>目录绝对路径</label><input id="grantPath" placeholder="例如：D:\\work\\demo" /></div>
         </div>
         <div class="row">
-          <select id="grantAccess">
-            <option value="read-write">可读写 (read-write)</option>
-            <option value="read-only">仅只读 (read-only)</option>
-          </select>
-          <label><input id="grantOwnerDirect" type="checkbox" checked /> 允许主人远程私聊访问</label>
-          <label><input id="grantGroupRead" type="checkbox" /> 允许群聊只读（仍硬禁写删）</label>
+          <select id="grantAccess"><option value="read-write">读写（read-write）</option><option value="read-only">只读（read-only）</option></select>
+          <label><input type="checkbox" id="grantOwnerDirect" checked /> 允许主人私聊访问</label>
+          <label><input type="checkbox" id="grantGroupRead" /> 允许群聊只读</label>
           <button class="btn primary" onclick="addGrant()">添加授权</button>
         </div>
       </div>
-
       <div class="card">
         <h2>已授权目录</h2>
-        <table>
-          <thead><tr><th>备注</th><th>真实路径</th><th>权限</th><th>远程 / 群聊只读</th><th>操作</th></tr></thead>
-          <tbody id="grantsBody"></tbody>
-        </table>
+        <table><thead><tr><th>别名</th><th>真实路径</th><th>权限</th><th>操作</th></tr></thead><tbody id="grantsBody"></tbody></table>
       </div>
-
       <div class="card">
-        <h2>最近文件快照（Undo 一键撤销）</h2>
-        <table>
-          <thead><tr><th>快照 ID</th><th>操作</th><th>目标路径</th><th>时间</th><th>操作</th></tr></thead>
-          <tbody id="snapshotsBody"></tbody>
-        </table>
+        <h2>写前自动快照（Undo Stack）</h2>
+        <table><thead><tr><th>时间</th><th>操作</th><th>目标路径</th><th>操作</th></tr></thead><tbody id="snapshotsBody"></tbody></table>
       </div>
     </section>
 
-    <!-- 3. 回收站 -->
+    <!-- Tab 3: 回收站 -->
     <section id="tab-trash" class="tab">
       <div class="card">
-        <div class="row" style="justify-content:space-between;">
-          <h2>授权目录回收站（同分区原子软删 · 支持冲突安全回滚）</h2>
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <h2 style="margin:0;">回收站（同分区软删 · 三策略冲突安全回滚）</h2>
           <div class="row">
-            <label class="muted">同名冲突策略：</label>
-            <select id="trashConflict">
-              <option value="backup_existing">先备份现存同名文件再还原（推荐）</option>
-              <option value="rename">保留现存新文件，重命名共存还原</option>
-              <option value="abort">遇到同名冲突直接中止</option>
+            <select id="trashConflictMode">
+              <option value="backup_existing">遇到同名冲突：备份新文件后还原（推荐）</option>
+              <option value="rename">遇到同名冲突：重命名还原</option>
+              <option value="abort">遇到同名冲突：中止还原</option>
             </select>
-            <label class="muted"><input id="trashShowResolved" type="checkbox" onchange="loadTrash()" /> 显示已处理</label>
+            <label><input type="checkbox" id="trashShowAll" onchange="loadTrash()" /> 显示已还原/清理</label>
           </div>
         </div>
-        <table>
-          <thead><tr><th>回收站 ID</th><th>原路径</th><th>大小</th><th>SHA-256</th><th>状态</th><th>删除时间</th><th>操作</th></tr></thead>
-          <tbody id="trashBody"></tbody>
-        </table>
+        <table><thead><tr><th>状态</th><th>原路径</th><th>大小</th><th>删除时间</th><th>操作</th></tr></thead><tbody id="trashBody"></tbody></table>
       </div>
     </section>
 
-    <!-- 4. Trace 回放 -->
+    <!-- Tab 4: 插件工坊 -->
+    <section id="tab-builder" class="tab">
+      <div class="card">
+        <h2>插件工坊对话窗（Builder Chat · worker_threads 隔离）</h2>
+        <p class="muted" style="margin-top:0;">核心源码已锁死不可修改；工坊生成的扩展全部落在 <span class="mono">user-plugins/</span> 并自动执行静态校验 + 隔离 Worker 干跑 + 热重载。离线演练模式可直接输入“帮我写一个倒计时插件”或“帮我写一个问候插件”。</p>
+        <div id="builderMessages" style="max-height:240px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:10px;background:#f8fafc;margin-bottom:10px;display:flex;flex-direction:column;gap:8px;"></div>
+        <div class="row" style="flex-wrap:nowrap;">
+          <input id="builderInput" style="flex:1;" placeholder="用大白话描述你想添加的 bot 插件功能..." onkeydown="if(event.key==='Enter')sendBuilderChat()" />
+          <button class="btn primary" onclick="sendBuilderChat()">生成并干跑上线</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <h2 style="margin:0;">已安装插件（隔离 Worker 管理）</h2>
+          <button class="btn sm" onclick="loadPlugins()">刷新列表</button>
+        </div>
+        <table><thead><tr><th>插件</th><th>状态</th><th>权限</th><th>注册工具/命令</th><th>操作</th></tr></thead><tbody id="pluginsBody"></tbody></table>
+      </div>
+    </section>
+
+    <!-- Tab 5: 插件市场 -->
+    <section id="tab-market" class="tab">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <h2 style="margin:0;">静态索引插件市场（registry.json + SHA-256 校验）</h2>
+            <p class="muted" style="margin:4px 0 0 0;">安装前强制核验权限确认与 SHA-256 摘要，并经过 Zip-Slip 拦截与 Worker 干跑验证。</p>
+          </div>
+          <div class="row">
+            <label class="btn sm" style="cursor:pointer;">导入本地 .zip<input id="importZipFile" type="file" accept=".zip" style="display:none;" onchange="importLocalZip(this)" /></label>
+            <button class="btn sm" onclick="loadMarketplace()">刷新市场</button>
+          </div>
+        </div>
+      </div>
+      <div id="marketGrid" class="market-grid"></div>
+    </section>
+
+    <!-- Tab 6: 通道与记忆 -->
+    <section id="tab-channels" class="tab">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;">
+          <h2 style="margin:0;">免公网通道状态（钉钉 Stream / 飞书 WS）</h2>
+          <button class="btn sm primary" onclick="reconnectChannels()">应用配置并重连</button>
+        </div>
+        <div id="channelStatusRow" class="row" style="margin-top:10px;"></div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>钉钉 Stream 配置（首发）</h3>
+          <div class="field"><label><input type="checkbox" id="dtEnabled" /> 启用钉钉长连接</label></div>
+          <div class="field"><label>Client ID (AppKey)</label><input id="dtClientId" /></div>
+          <div class="field"><label>Client Secret（留空保留原值）</label><input id="dtClientSecret" type="password" /></div>
+          <div class="field"><label>主人 UserId / StaffId（逗号分隔）</label><input id="dtOwners" /></div>
+          <div class="field"><label>互动卡片模板 ID（可选，不填走免模板卡片）</label><input id="dtCardTpl" /></div>
+          <div class="field"><label><input type="checkbox" id="dtProactive" /> 开启群聊主动攒批接话</label></div>
+        </div>
+        <div class="card">
+          <h3>飞书 WebSocket 配置（次发）</h3>
+          <div class="field"><label><input type="checkbox" id="fsEnabled" /> 启用飞书长连接</label></div>
+          <div class="field"><label>App ID</label><input id="fsAppId" /></div>
+          <div class="field"><label>App Secret（留空保留原值）</label><input id="fsAppSecret" type="password" /></div>
+          <div class="field"><label>主人 open_id（逗号分隔）</label><input id="fsOwners" /></div>
+          <div class="field"><label><input type="checkbox" id="fsProactive" /> 开启群聊主动攒批接话</label></div>
+        </div>
+      </div>
+      <div class="card">
+        <button class="btn primary" onclick="saveChannelSettings()">保存通道配置（密钥自动脱敏）</button>
+      </div>
+      <div class="card">
+        <h2>长期记忆库（SQLite 去重持久化）</h2>
+        <div class="row" style="margin-bottom:10px;">
+          <input id="memContent" style="flex:1;" placeholder="新增一条长期记忆，例如：主人偏好简洁中文总结" />
+          <input id="memCategory" style="width:140px;" value="preference" placeholder="分类" />
+          <button class="btn primary sm" onclick="addMemory()">添加记忆</button>
+        </div>
+        <table><thead><tr><th>作用域</th><th>分类</th><th>内容</th><th>操作</th></tr></thead><tbody id="memoriesBody"></tbody></table>
+      </div>
+    </section>
+
+    <!-- Tab 7: Trace 回放 -->
     <section id="tab-trace" class="tab">
       <div class="trace-split">
-        <div class="card">
-          <h2>运行记录 (agent_runs)</h2>
+        <div class="card" style="margin:0;">
+          <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+            <h2 style="margin:0;">运行记录</h2>
+            <button class="btn sm" onclick="loadRuns()">刷新</button>
+          </div>
           <div id="runsList"></div>
         </div>
-        <div class="card">
-          <h2>步骤明细回放 (agent_steps)</h2>
-          <div id="runDetail" class="muted">请在左侧选择一条运行记录查看完整执行链路。</div>
+        <div class="card" style="margin:0;">
+          <h2>步骤回放明细</h2>
+          <div id="runDetail" class="muted">点击左侧任意运行记录查看完整 LLM / 工具 / 护栏 / 审批链路。</div>
         </div>
       </div>
     </section>
 
-    <!-- 5. 模型与安全设置 -->
-    <section id="tab-config" class="tab">
+    <!-- Tab 8: 模型与安全设置 -->
+    <section id="tab-settings" class="tab">
       <div class="card">
-        <h2>模型接入与预算</h2>
-        <p class="muted">密钥仅保存在本地 secrets/config.json（Git 已忽略），任何接口绝不回传明文。</p>
+        <h2>大模型与安全设置</h2>
         <div class="grid-2">
-          <div class="field">
-            <label>运行模式</label>
-            <select id="cfgMode">
-              <option value="demo">离线演练模式（免 Key 体验沙箱/审批/回收站）</option>
-              <option value="live">真实大模型模式 (live)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>服务商</label>
-            <select id="cfgProvider">
-              <option value="deepseek">DeepSeek</option>
-              <option value="openai">OpenAI 兼容</option>
-              <option value="gemini">Gemini 原生</option>
-            </select>
-          </div>
+          <div class="field"><label>运行模式</label><select id="cfgMode"><option value="demo">离线演练模式（demo · 零 Key）</option><option value="live">真实大模型模式（live）</option></select></div>
+          <div class="field"><label>服务商</label><select id="cfgProvider"><option value="deepseek">DeepSeek</option><option value="openai">OpenAI 兼容</option><option value="gemini">Google Gemini</option></select></div>
           <div class="field"><label>API Base URL</label><input id="cfgBaseUrl" placeholder="https://api.deepseek.com/v1" /></div>
           <div class="field"><label>模型名</label><input id="cfgModel" placeholder="deepseek-chat" /></div>
-          <div class="field"><label>API Key（留空则保持原值）<span id="cfgKeyState" class="muted"></span></label><input id="cfgApiKey" type="password" placeholder="输入新 Key" /></div>
-          <div class="field"><label>单会话每日 Token 预算上限（0 为不限）</label><input id="cfgBudget" type="number" min="0" /></div>
+          <div class="field"><label>API Key（留空保留原明文，绝不回传前端）</label><input id="cfgApiKey" type="password" /></div>
+          <div class="field"><label>单会话日 Token 硬上限（0 表示不限）</label><input id="cfgDailyLimit" type="number" min="0" /></div>
         </div>
-        <div class="field"><label>系统人设提示词</label><textarea id="cfgPrompt" rows="3"></textarea></div>
-        <div class="row">
-          <button class="btn primary" onclick="saveConfig()">保存配置</button>
-          <button class="btn" onclick="clearApiKey()">清除已存 Key</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>管理台访问鉴权（服务器部署强烈建议开启）</h2>
-        <div class="row">
-          <input id="cfgAdminToken" type="password" style="width:260px" placeholder="设置新的管理密令" />
-          <span id="cfgAdminState" class="muted"></span>
-          <button class="btn primary" onclick="saveAdminToken()">更新密令</button>
-          <button class="btn" onclick="clearAdminToken()">关闭鉴权</button>
-        </div>
+        <div class="field"><label>系统人设提示词（静态前缀固定以优化 KV Cache）</label><textarea id="cfgSystemPrompt" rows="3"></textarea></div>
+        <div class="field"><label>管理控制台密令 adminToken（服务器部署必设）</label><input id="cfgAdminToken" type="password" placeholder="留空不修改" /></div>
+        <button class="btn primary" onclick="saveSettings()">保存设置</button>
       </div>
     </section>
   </main>
 </div>
 
-<div id="toast" class="toast"></div>
+<!-- 3 分钟新手配置向导弹窗 -->
+<div id="wizardModal" class="modal-backdrop">
+  <div class="modal">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+      <h2 style="margin:0;">PinoBot 3 分钟新手配置向导</h2>
+      <button class="btn sm" onclick="closeWizard()">关闭</button>
+    </div>
+    <div class="wizard-step">
+      <strong>第 1 步：选模式 & 试跑沙箱</strong>
+      <p class="muted" style="margin:6px 0 0 0;">无需 API Key，默认已在「离线演练模式」就绪。若想接入真实大模型，前往「模型与安全设置」填入 DeepSeek / OpenAI / Gemini Key 并切到 live 模式。</p>
+    </div>
+    <div class="wizard-step">
+      <strong>第 2 步：授权一个测试文件夹</strong>
+      <p class="muted" style="margin:6px 0 0 0;">前往「授权目录与快照」添加一个空测试目录。PinoBot 默认只允许读写白名单目录，并自动启用写前快照与同分区回收站回滚，绝不会误碰系统与 secrets 目录。</p>
+    </div>
+    <div class="wizard-step">
+      <strong>第 3 步：1 分钟免费开通钉钉 Stream 机器人（免公网 / 免域名 / 免企业认证）</strong>
+      <ol class="muted" style="margin:6px 0 0 0;padding-left:20px;line-height:1.7;">
+        <li>使用个人手机号登录钉钉开放平台，创建一个<strong>免费个人测试团队</strong>；</li>
+        <li>新建「企业内部应用」→ 添加「机器人」能力 → 消息接收模式选择 <strong>Stream 模式</strong>；</li>
+        <li>将凭证页的 <strong>Client ID / Client Secret</strong> 填入本台「通道与记忆」，填上自己的 StaffId 并点「应用配置并重连」；</li>
+        <li>手机钉钉给机器人发“帮我删除 demo.txt”，即可体验<strong>远程高危审批卡片与断点恢复</strong>！</li>
+      </ol>
+    </div>
+    <div class="row" style="justify-content:flex-end;margin-top:12px;">
+      <button class="btn primary" onclick="closeWizard()">我知道了，开始使用</button>
+    </div>
+  </div>
+</div>
 
 <script>
 const TOKEN_KEY = 'pinobot_admin_token';
-document.getElementById('tokenInput').value = localStorage.getItem(TOKEN_KEY) || '';
+function getToken() { return localStorage.getItem(TOKEN_KEY) || ''; }
+function setToken(v) { localStorage.setItem(TOKEN_KEY, v || ''); }
+async function api(path, opts = {}) {
+  const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+  const t = getToken();
+  if (t) headers['Authorization'] = 'Bearer ' + t;
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+function fmtTime(ms) { return ms ? new Date(ms).toLocaleString('zh-CN') : '-'; }
+function openWizard() { document.getElementById('wizardModal').classList.add('open'); }
+function closeWizard() { document.getElementById('wizardModal').classList.remove('open'); }
 
-function esc(s) {
-  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+function switchTab(id, btn) {
+  document.querySelectorAll('.tab').forEach((el) => el.classList.remove('active'));
+  document.querySelectorAll('nav button').forEach((el) => el.classList.remove('active'));
+  document.getElementById('tab-' + id).classList.add('active');
+  if (btn) btn.classList.add('active');
+  if (id === 'grants') { loadGrants(); loadSnapshots(); }
+  if (id === 'trash') loadTrash();
+  if (id === 'builder') loadPlugins();
+  if (id === 'market') loadMarketplace();
+  if (id === 'channels') { loadChannels(); loadMemories(); }
+  if (id === 'trace') loadRuns();
+  if (id === 'settings') loadSettings();
 }
-function fmtTime(ms) {
-  if (!ms) return '-';
-  return new Date(ms).toLocaleString('zh-CN', { hour12: false });
-}
-function toast(msg, isErr) {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.style.background = isErr ? '#991b1b' : '#0f172a';
-  el.style.display = 'block';
-  clearTimeout(window.__toastTimer);
-  window.__toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3200);
-}
-function authHeaders() {
-  const tok = localStorage.getItem(TOKEN_KEY) || '';
-  return tok ? { Authorization: 'Bearer ' + tok } : {};
-}
-async function api(url, opts = {}) {
-  const res = await fetch(url, {
-    ...opts,
-    headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(opts.headers || {}) },
-  });
-  const data = await res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }));
-  if (res.status === 401) {
-    toast('未授权，请在右上角输入正确管理密令', true);
-  }
-  return { status: res.status, data };
-}
-function saveToken() {
-  const v = document.getElementById('tokenInput').value.trim();
-  if (v) localStorage.setItem(TOKEN_KEY, v); else localStorage.removeItem(TOKEN_KEY);
-  refreshAll();
-  toast('已更新密令并刷新状态');
-}
-function switchTab(name) {
-  document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
-  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.id === 'tab-' + name));
-  if (name === 'grants') { loadGrants(); loadSnapshots(); }
-  if (name === 'trash') loadTrash();
-  if (name === 'trace') loadRuns();
-  if (name === 'config') loadConfig();
-}
+
 function appendMsg(kind, text) {
   const box = document.getElementById('chatMessages');
   const div = document.createElement('div');
@@ -364,258 +411,293 @@ function appendMsg(kind, text) {
 }
 function appendTicketCard(ticket) {
   const box = document.getElementById('chatMessages');
-  const card = document.createElement('div');
-  card.className = 'ticket-card';
-  card.id = 'tkt-' + ticket.ticketId;
-  card.innerHTML =
-    '<div class="row" style="justify-content:space-between;">' +
-      '<strong>⚠️ 需要审批：' + esc(ticket.title) + '</strong>' +
-      '<span class="badge tainted">' + esc(ticket.riskLevel) + '</span>' +
-    '</div>' +
-    '<div class="muted" style="margin-top:6px;">' + esc(ticket.summary) + '</div>' +
-    (ticket.diffPreview ? '<pre>' + esc(ticket.diffPreview) + '</pre>' : '') +
-    '<div class="row" style="margin-top:8px;">' +
-      '<button class="btn ok sm" onclick="decideTicket(\\'' + esc(ticket.ticketId) + '\\', \\'approved\\')">批准执行</button>' +
-      '<button class="btn danger sm" onclick="decideTicket(\\'' + esc(ticket.ticketId) + '\\', \\'rejected\\')">拒绝</button>' +
-      '<span class="mono muted">' + esc(ticket.ticketId) + '</span>' +
-    '</div>';
-  box.appendChild(card);
+  if (document.getElementById('tkt-' + ticket.ticketId)) return;
+  const div = document.createElement('div');
+  div.className = 'ticket-card';
+  div.id = 'tkt-' + ticket.ticketId;
+  div.innerHTML = '<div><strong>高危审批请求：' + escapeHtml(ticket.title) + '</strong> <span class="badge pending">' + escapeHtml(ticket.riskLevel) + '</span></div>'
+    + '<div class="muted" style="margin-top:4px;">' + escapeHtml(ticket.summary) + '</div>'
+    + (ticket.diffPreview ? '<pre>' + escapeHtml(ticket.diffPreview) + '</pre>' : '')
+    + '<div class="row" style="margin-top:8px;">'
+    + '<button class="btn ok sm" onclick="decideTicket(\\'' + ticket.ticketId + '\\', \\'approved\\')">批准执行</button>'
+    + '<button class="btn danger sm" onclick="decideTicket(\\'' + ticket.ticketId + '\\', \\'rejected\\')">拒绝</button>'
+    + '</div>';
+  box.appendChild(div);
   box.scrollTop = box.scrollHeight;
 }
-function fillChat(txt) {
+function quickFill(txt) {
   document.getElementById('chatInput').value = txt;
   document.getElementById('chatInput').focus();
-}
-function clearChatView() {
-  document.getElementById('chatMessages').innerHTML = '';
 }
 async function sendChat() {
   const input = document.getElementById('chatInput');
   const text = input.value.trim();
   if (!text) return;
-  const origin = document.getElementById('chatOrigin').value;
   input.value = '';
+  const origin = document.getElementById('originSelect').value;
   appendMsg('user', text);
-  const { data } = await api('/api/chat', { method: 'POST', body: JSON.stringify({ text, origin }) });
-  if (!data.ok) { appendMsg('sys', '请求失败：' + (data.error || '未知错误')); return; }
-  if (data.tainted) appendMsg('sys', '污点保护已激活：本轮已读取外部不可信内容，后续写入操作已自动提级为审批态。');
-  if (data.status === 'awaiting_approval' && Array.isArray(data.tickets)) {
-    data.tickets.forEach(appendTicketCard);
-  } else if (data.replyText) {
-    appendMsg('bot', data.replyText);
-  } else {
-    appendMsg('sys', '运行状态：' + data.status + (data.error ? ' (' + data.error + ')' : ''));
-  }
-  loadHealth();
+  try {
+    const res = await api('/api/chat', { method: 'POST', body: JSON.stringify({ text, origin }) });
+    if (res.tainted) appendMsg('sys', '本轮已读取外部不可信内容，后续写入自动提级审批。');
+    if (res.status === 'awaiting_approval' && Array.isArray(res.tickets)) {
+      res.tickets.forEach(appendTicketCard);
+      refreshPendingTickets();
+    } else {
+      appendMsg('bot', res.replyText || ('状态：' + res.status + (res.error ? ' · ' + res.error : '')));
+    }
+  } catch (e) { appendMsg('sys', '请求失败：' + e.message); }
 }
 async function decideTicket(ticketId, decision) {
-  const { data } = await api('/api/tickets/' + encodeURIComponent(ticketId) + '/decide', {
-    method: 'POST',
-    body: JSON.stringify({ decision, actorId: 'owner_local' }),
-  });
-  const card = document.getElementById('tkt-' + ticketId);
-  if (card) {
-    const label = decision === 'approved' ? '已批准' : '已拒绝';
-    card.querySelectorAll('button').forEach((b) => b.disabled = true);
-    const note = document.createElement('div');
-    note.className = 'muted';
-    note.style.marginTop = '6px';
-    note.textContent = '审批结果：' + label + ' -> Run 状态：' + (data.status || data.error || 'unknown');
-    card.appendChild(note);
-  }
-  if (data.replyText) appendMsg('bot', data.replyText);
-  else if (data.error) appendMsg('sys', '恢复结果：' + data.error);
-  loadHealth();
+  try {
+    const res = await api('/api/tickets/' + encodeURIComponent(ticketId) + '/decide', {
+      method: 'POST', body: JSON.stringify({ decision, actorId: 'owner_local' }),
+    });
+    const el = document.getElementById('tkt-' + ticketId);
+    if (el) el.innerHTML = '<div><strong>审批已处理：' + escapeHtml(res.ticket?.status || res.status) + '</strong></div>';
+    appendMsg('bot', res.replyText || ('断点恢复状态：' + res.status));
+    refreshPendingTickets();
+  } catch (e) { appendMsg('sys', '审批处理失败：' + e.message); }
 }
-async function loadHealth() {
-  const { data } = await api('/api/health');
-  if (!data.ok) return;
-  const mb = document.getElementById('modeBadge');
-  mb.textContent = data.mode === 'live' ? '真实模型' : '演练模式';
-  mb.className = 'badge ' + (data.mode === 'live' ? 'live' : 'demo');
-  const pb = document.getElementById('pendingBadge');
-  const navC = document.getElementById('navTicketCount');
-  if (data.pendingTicketCount > 0) {
-    pb.style.display = 'inline-flex';
-    pb.textContent = data.pendingTicketCount + ' 待审批';
-    navC.textContent = '(' + data.pendingTicketCount + ')';
-  } else {
-    pb.style.display = 'none';
-    navC.textContent = '';
-  }
+async function refreshPendingTickets() {
+  try {
+    const res = await api('/api/tickets?status=pending');
+    const b = document.getElementById('pendingCountBadge');
+    const n = (res.tickets || []).length;
+    b.textContent = String(n);
+    b.style.display = n > 0 ? 'inline-flex' : 'none';
+    (res.tickets || []).forEach(appendTicketCard);
+  } catch {}
 }
+
 async function loadGrants() {
-  const { data } = await api('/api/grants');
+  const res = await api('/api/grants');
   const tbody = document.getElementById('grantsBody');
-  if (!data.ok || !data.grants.length) {
-    tbody.innerHTML = '<tr><td colspan="5" class="muted">暂未登记任何授权工作目录</td></tr>';
-    return;
-  }
-  tbody.innerHTML = data.grants.map((g) =>
-    '<tr><td>' + esc(g.label) + '</td><td class="mono">' + esc(g.realPath) + '</td>' +
-    '<td>' + esc(g.access) + '</td>' +
-    '<td>' + (g.allowInOwnerDirect ? '私聊可访问' : '仅本机') + ' / ' + (g.allowReadInGroup ? '群聊只读' : '群聊关闭') + '</td>' +
-    '<td><button class="btn sm danger" onclick="removeGrant(\\'' + esc(g.id) + '\\')">移除</button></td></tr>'
-  ).join('');
+  tbody.innerHTML = (res.grants || []).map((g) => '<tr><td>' + escapeHtml(g.label) + '</td><td class="mono">' + escapeHtml(g.realPath) + '</td><td>' + escapeHtml(g.access) + '</td><td><button class="btn danger sm" onclick="removeGrant(\\'' + g.id + '\\')">移除</button></td></tr>').join('') || '<tr><td colspan="4" class="muted">暂无授权目录</td></tr>';
 }
 async function addGrant() {
-  const payload = {
-    label: document.getElementById('grantLabel').value.trim(),
-    dirPath: document.getElementById('grantPath').value.trim(),
-    access: document.getElementById('grantAccess').value,
-    allowInOwnerDirect: document.getElementById('grantOwnerDirect').checked,
-    allowReadInGroup: document.getElementById('grantGroupRead').checked,
-  };
-  const { data } = await api('/api/grants', { method: 'POST', body: JSON.stringify(payload) });
-  if (!data.ok) return toast(data.error || '添加失败', true);
-  document.getElementById('grantLabel').value = '';
-  document.getElementById('grantPath').value = '';
-  toast('已添加授权目录');
-  loadGrants(); loadHealth();
+  try {
+    await api('/api/grants', { method: 'POST', body: JSON.stringify({ label: document.getElementById('grantLabel').value.trim(), dirPath: document.getElementById('grantPath').value.trim(), access: document.getElementById('grantAccess').value, allowInOwnerDirect: document.getElementById('grantOwnerDirect').checked, allowReadInGroup: document.getElementById('grantGroupRead').checked }) });
+    document.getElementById('grantLabel').value = '';
+    document.getElementById('grantPath').value = '';
+    loadGrants();
+  } catch (e) { alert(e.message); }
 }
-async function removeGrant(id) {
-  const { data } = await api('/api/grants/' + encodeURIComponent(id), { method: 'DELETE' });
-  if (!data.ok) return toast(data.error || '移除失败', true);
-  toast('已移除授权');
-  loadGrants(); loadHealth();
-}
+async function removeGrant(id) { await api('/api/grants/' + encodeURIComponent(id), { method: 'DELETE' }); loadGrants(); }
 async function loadSnapshots() {
-  const { data } = await api('/api/snapshots');
+  const res = await api('/api/snapshots');
   const tbody = document.getElementById('snapshotsBody');
-  if (!data.ok || !data.snapshots.length) {
-    tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无文件快照记录</td></tr>';
-    return;
-  }
-  tbody.innerHTML = data.snapshots.map((s) =>
-    '<tr><td class="mono">' + esc(s.snapshotId) + '</td><td>' + esc(s.operation) + '</td>' +
-    '<td class="mono">' + esc(s.targetPath) + '</td><td>' + esc(fmtTime(s.createdAt)) + '</td>' +
-    '<td>' + (s.operation === 'restore' ? '<span class="muted">-</span>' : '<button class="btn sm" onclick="rollbackSnap(\\'' + esc(s.snapshotId) + '\\')">一键回滚</button>') + '</td></tr>'
-  ).join('');
+  tbody.innerHTML = (res.snapshots || []).map((s) => '<tr><td>' + fmtTime(s.createdAt) + '</td><td>' + escapeHtml(s.operation) + '</td><td class="mono">' + escapeHtml(s.targetPath) + '</td><td><button class="btn sm" onclick="rollbackSnap(\\'' + s.snapshotId + '\\')">撤销回滚</button></td></tr>').join('') || '<tr><td colspan="4" class="muted">暂无快照</td></tr>';
 }
 async function rollbackSnap(id) {
-  const { data } = await api('/api/snapshots/' + encodeURIComponent(id) + '/rollback', { method: 'POST' });
-  if (!data.ok) return toast(data.error || '回滚失败', true);
-  toast('已回滚：' + data.restoredPath);
-  loadSnapshots();
+  try { const r = await api('/api/snapshots/' + encodeURIComponent(id) + '/rollback', { method: 'POST' }); alert('已还原：' + r.restoredPath); loadSnapshots(); } catch (e) { alert(e.message); }
 }
+
 async function loadTrash() {
-  const includeResolved = document.getElementById('trashShowResolved').checked;
-  const { data } = await api('/api/trash?includeResolved=' + includeResolved);
+  const showAll = document.getElementById('trashShowAll').checked;
+  const res = await api('/api/trash' + (showAll ? '?includeResolved=true' : ''));
   const tbody = document.getElementById('trashBody');
-  if (!data.ok || !data.items.length) {
-    tbody.innerHTML = '<tr><td colspan="7" class="muted">回收站为空</td></tr>';
-    return;
-  }
-  tbody.innerHTML = data.items.map((t) =>
-    '<tr><td class="mono">' + esc(t.trashId) + '</td><td class="mono">' + esc(t.originalPath) + '</td>' +
-    '<td>' + esc(t.sizeBytes) + ' B</td><td class="mono">' + esc(t.sha256.slice(0, 12)) + '…</td>' +
-    '<td>' + esc(t.status) + '</td><td>' + esc(fmtTime(t.deletedAt)) + '</td>' +
-    '<td>' + (t.status === 'active'
-      ? '<button class="btn ok sm" onclick="restoreTrash(\\'' + esc(t.trashId) + '\\')">还原</button> <button class="btn danger sm" onclick="purgeTrash(\\'' + esc(t.trashId) + '\\')">彻底删</button>'
-      : '<span class="muted">已处理</span>') + '</td></tr>'
-  ).join('');
+  tbody.innerHTML = (res.items || []).map((t) => '<tr><td>' + escapeHtml(t.status) + '</td><td class="mono">' + escapeHtml(t.originalPath) + '</td><td>' + t.sizeBytes + 'B</td><td>' + fmtTime(t.deletedAt) + '</td><td>'
+    + (t.status === 'active' ? '<button class="btn ok sm" onclick="restoreTrash(\\'' + t.trashId + '\\')">还原</button> <button class="btn danger sm" onclick="purgeTrash(\\'' + t.trashId + '\\')">彻底清理</button>' : '-') + '</td></tr>').join('') || '<tr><td colspan="5" class="muted">回收站为空</td></tr>';
 }
 async function restoreTrash(id) {
-  const conflict = document.getElementById('trashConflict').value;
-  const { data } = await api('/api/trash/' + encodeURIComponent(id) + '/restore', {
-    method: 'POST',
-    body: JSON.stringify({ conflict }),
-  });
-  if (!data.ok) return toast(data.error || '还原失败', true);
-  toast('已还原至 ' + data.restoredPath + (data.conflictHandled ? '（' + data.conflictHandled + '）' : ''));
-  loadTrash();
+  try {
+    const conflict = document.getElementById('trashConflictMode').value;
+    const r = await api('/api/trash/' + encodeURIComponent(id) + '/restore', { method: 'POST', body: JSON.stringify({ conflict }) });
+    alert('已还原至：' + r.restoredPath + (r.conflictHandled ? '\\n处理策略：' + r.conflictHandled : ''));
+    loadTrash();
+  } catch (e) { alert(e.message); }
 }
 async function purgeTrash(id) {
-  if (!confirm('确定彻底删除该文件？删除后不可从回收站恢复。')) return;
-  const { data } = await api('/api/trash/' + encodeURIComponent(id), { method: 'DELETE' });
-  if (!data.ok) return toast(data.error || '清理失败', true);
-  toast('已彻底删除');
-  loadTrash();
+  if (!confirm('确认彻底清理该回收站文件（不可恢复）？')) return;
+  await api('/api/trash/' + encodeURIComponent(id), { method: 'DELETE' }); loadTrash();
 }
+
+function appendBuilderMsg(kind, text) {
+  const box = document.getElementById('builderMessages');
+  const div = document.createElement('div');
+  div.className = 'msg ' + kind;
+  div.style.maxWidth = '95%';
+  div.textContent = text;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+async function sendBuilderChat() {
+  const input = document.getElementById('builderInput');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  appendBuilderMsg('user', text);
+  try {
+    const res = await api('/api/builder/chat', { method: 'POST', body: JSON.stringify({ text }) });
+    appendBuilderMsg('bot', res.replyText || ('状态：' + res.status));
+    loadPlugins();
+  } catch (e) { appendBuilderMsg('sys', '工坊执行失败：' + e.message); }
+}
+async function loadPlugins() {
+  const res = await api('/api/plugins');
+  const tbody = document.getElementById('pluginsBody');
+  tbody.innerHTML = (res.plugins || []).map((p) => '<tr><td><strong>' + escapeHtml(p.manifest.name) + '</strong><div class="mono muted">' + escapeHtml(p.pluginId) + ' v' + escapeHtml(p.manifest.version) + '</div></td>'
+    + '<td>' + (p.running ? '<span class="badge live">运行中</span>' : '<span class="badge">已停用</span>') + (p.faultCount ? ' <span class="badge pending">故障 ' + p.faultCount + '</span>' : '') + '</td>'
+    + '<td>' + (p.manifest.permissions || []).map((x) => '<span class="perm-tag">' + escapeHtml(x) + '</span>').join('') + '</td>'
+    + '<td class="mono">' + escapeHtml((p.tools || []).map((t) => t.name).concat((p.commands || []).map((c) => '/' + c.name)).join(', ') || '-') + '</td>'
+    + '<td class="row"><button class="btn sm" onclick="togglePlugin(\\'' + p.pluginId + '\\',' + (!p.enabled) + ')">' + (p.enabled ? '停用' : '启用') + '</button>'
+    + '<button class="btn sm" onclick="reloadPlugin(\\'' + p.pluginId + '\\')">热重载</button>'
+    + '<button class="btn sm" onclick="exportPlugin(\\'' + p.pluginId + '\\')">导出ZIP</button></td></tr>').join('') || '<tr><td colspan="5" class="muted">暂无用户插件，可在上方工坊生成或到「插件市场」安装。</td></tr>';
+}
+async function togglePlugin(id, enabled) { await api('/api/plugins/' + encodeURIComponent(id) + '/toggle', { method: 'POST', body: JSON.stringify({ enabled }) }); loadPlugins(); }
+async function reloadPlugin(id) { await api('/api/plugins/' + encodeURIComponent(id) + '/reload', { method: 'POST' }); loadPlugins(); }
+function exportPlugin(id) { window.open('/api/plugins/' + encodeURIComponent(id) + '/export', '_blank'); }
+
+async function loadMarketplace() {
+  const res = await api('/api/marketplace/catalog');
+  const grid = document.getElementById('marketGrid');
+  const list = res.catalog?.plugins || [];
+  grid.innerHTML = list.map((p) => '<div class="market-item">'
+    + '<div class="row" style="justify-content:space-between;"><strong>' + escapeHtml(p.name) + '</strong><span class="badge">v' + escapeHtml(p.version) + '</span></div>'
+    + '<p class="muted" style="margin:6px 0;">' + escapeHtml(p.description) + '</p>'
+    + '<div style="margin-bottom:8px;">' + (p.permissions || []).map((x) => '<span class="perm-tag">' + escapeHtml(x) + '</span>').join('') + '</div>'
+    + '<div class="mono muted" style="font-size:11px;word-break:break-all;margin-bottom:10px;">SHA-256: ' + escapeHtml(p.sha256.slice(0, 20)) + '...</div>'
+    + '<button class="btn primary sm" onclick="installMarketPlugin(\\'' + p.id + '\\',' + escapeHtml(JSON.stringify(p.permissions || [])) + ')">确认权限并安装</button>'
+    + '</div>').join('') || '<div class="card muted">市场索引为空</div>';
+}
+async function installMarketPlugin(id, perms) {
+  if (!confirm('即将安装插件 ' + id + '，所需权限：\\n' + perms.join(', ') + '\\n\\n是否确认授权并校验 SHA-256 安装？')) return;
+  try {
+    await api('/api/marketplace/install', { method: 'POST', body: JSON.stringify({ pluginId: id, confirmedPermissions: perms }) });
+    alert('安装并启用成功：' + id);
+    loadPlugins();
+  } catch (e) { alert('安装失败：' + e.message); }
+}
+async function importLocalZip(input) {
+  const file = input.files?.[0];
+  if (!file) return;
+  const buf = new Uint8Array(await file.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < buf.length; i += 1) bin += String.fromCharCode(buf[i]);
+  try {
+    await api('/api/plugins/import-zip', { method: 'POST', body: JSON.stringify({ base64: btoa(bin) }) });
+    alert('本地插件导入并挂载成功！');
+    loadPlugins();
+  } catch (e) { alert('导入失败：' + e.message); }
+  input.value = '';
+}
+
+async function loadChannels() {
+  const [stRes, cfgRes] = await Promise.all([api('/api/channels/status'), api('/api/config')]);
+  document.getElementById('channelStatusRow').innerHTML = (stRes.channels || []).map((c) => '<span class="badge ' + (c.status === 'connected' ? 'live' : '') + '">' + escapeHtml(c.channel) + ': ' + escapeHtml(c.status) + (c.lastError ? ' (' + escapeHtml(c.lastError) + ')' : '') + '</span>').join('');
+  const dt = cfgRes.config.channels.dingtalk;
+  document.getElementById('dtEnabled').checked = dt.enabled;
+  document.getElementById('dtClientId').value = dt.clientId;
+  document.getElementById('dtClientSecret').placeholder = dt.hasClientSecret ? '已保存：' + dt.clientSecretMasked : '未配置';
+  document.getElementById('dtOwners').value = (dt.ownerUserIds || []).join(', ');
+  document.getElementById('dtCardTpl').value = dt.cardTemplateId;
+  document.getElementById('dtProactive').checked = dt.proactiveInGroup;
+  const fs = cfgRes.config.channels.feishu;
+  document.getElementById('fsEnabled').checked = fs.enabled;
+  document.getElementById('fsAppId').value = fs.appId;
+  document.getElementById('fsAppSecret').placeholder = fs.hasAppSecret ? '已保存：' + fs.appSecretMasked : '未配置';
+  document.getElementById('fsOwners').value = (fs.ownerOpenIds || []).join(', ');
+  document.getElementById('fsProactive').checked = fs.proactiveInGroup;
+}
+async function saveChannelSettings() {
+  try {
+    await api('/api/config', { method: 'POST', body: JSON.stringify({ channels: {
+      dingtalk: {
+        enabled: document.getElementById('dtEnabled').checked,
+        clientId: document.getElementById('dtClientId').value.trim(),
+        clientSecret: document.getElementById('dtClientSecret').value.trim(),
+        ownerUserIds: document.getElementById('dtOwners').value.trim(),
+        cardTemplateId: document.getElementById('dtCardTpl').value.trim(),
+        proactiveInGroup: document.getElementById('dtProactive').checked,
+      },
+      feishu: {
+        enabled: document.getElementById('fsEnabled').checked,
+        appId: document.getElementById('fsAppId').value.trim(),
+        appSecret: document.getElementById('fsAppSecret').value.trim(),
+        ownerOpenIds: document.getElementById('fsOwners').value.trim(),
+        proactiveInGroup: document.getElementById('fsProactive').checked,
+      },
+    } }) });
+    document.getElementById('dtClientSecret').value = '';
+    document.getElementById('fsAppSecret').value = '';
+    alert('通道配置已保存（密钥已脱敏落盘）');
+    loadChannels();
+  } catch (e) { alert(e.message); }
+}
+async function reconnectChannels() { await api('/api/channels/reconnect', { method: 'POST' }); loadChannels(); }
+
+async function loadMemories() {
+  const res = await api('/api/memories');
+  document.getElementById('memoriesBody').innerHTML = (res.memories || []).map((m) => '<tr><td class="mono">' + escapeHtml(m.scopeKind + ':' + m.scopeId) + '</td><td>' + escapeHtml(m.category) + '</td><td>' + escapeHtml(m.content) + '</td><td><button class="btn danger sm" onclick="delMemory(' + m.id + ')">删除</button></td></tr>').join('') || '<tr><td colspan="4" class="muted">暂无长期记忆</td></tr>';
+}
+async function addMemory() {
+  const content = document.getElementById('memContent').value.trim();
+  if (!content) return;
+  await api('/api/memories', { method: 'POST', body: JSON.stringify({ content, category: document.getElementById('memCategory').value.trim() || 'preference' }) });
+  document.getElementById('memContent').value = '';
+  loadMemories();
+}
+async function delMemory(id) { await api('/api/memories/' + id, { method: 'DELETE' }); loadMemories(); }
+
 async function loadRuns() {
-  const { data } = await api('/api/runs');
-  const box = document.getElementById('runsList');
-  if (!data.ok || !data.runs.length) { box.innerHTML = '<div class="muted">暂无运行记录</div>'; return; }
-  box.innerHTML = data.runs.map((r) =>
-    '<div class="run-item" onclick="loadRunDetail(\\'' + esc(r.runId) + '\\')">' +
-      '<div class="row" style="justify-content:space-between;"><strong class="mono">' + esc(r.runId) + '</strong><span class="badge">' + esc(r.status) + '</span></div>' +
-      '<div class="muted" style="margin-top:4px;">来源 ' + esc(r.origin) + ' · 轮次 ' + esc(r.round) + ' · Token ' + esc(r.usage.totalTokens) +
-      (r.tainted ? ' <span class="badge tainted">TAINTED</span>' : '') + '</div>' +
-      '<div class="muted">' + esc(fmtTime(r.startedAt)) + '</div>' +
-    '</div>'
-  ).join('');
+  const res = await api('/api/runs');
+  document.getElementById('runsList').innerHTML = (res.runs || []).map((r) => '<div class="run-item" onclick="loadRunDetail(\\'' + r.runId + '\\')"><div class="row" style="justify-content:space-between;"><strong class="mono">' + escapeHtml(r.runId) + '</strong><span class="badge">' + escapeHtml(r.status) + '</span></div><div class="muted">' + escapeHtml(r.origin) + ' · ' + r.round + ' 轮 · ' + fmtTime(r.startedAt) + '</div></div>').join('') || '<div class="muted">暂无运行记录</div>';
 }
 async function loadRunDetail(runId) {
-  const { data } = await api('/api/runs/' + encodeURIComponent(runId));
-  const box = document.getElementById('runDetail');
-  if (!data.ok) { box.textContent = data.error || '加载失败'; return; }
-  const stepsHtml = (data.steps || []).map((s) => {
-    const cls = !s.ok ? 'fail' : (s.stepType === 'guard' ? 'guard' : (s.stepType === 'approval' ? 'approval' : ''));
-    return '<div class="step-item ' + cls + '">' +
-      '<div class="row" style="justify-content:space-between;"><strong>R' + esc(s.round) + ' · ' + esc(s.stepType) + (s.toolName ? ' · ' + esc(s.toolName) : '') + '</strong>' +
-      '<span class="muted">' + (s.ok ? 'OK' : 'ERR') + ' · ' + esc(s.durationMs) + 'ms</span></div>' +
-      (s.argsJson ? '<div class="mono muted" style="margin-top:4px;">args: ' + esc(s.argsJson) + '</div>' : '') +
-      (s.resultSnippet ? '<div class="mono" style="margin-top:4px; white-space:pre-wrap;">' + esc(s.resultSnippet) + '</div>' : '') +
-      (s.error ? '<div class="mono" style="color:#b91c1c; margin-top:4px;">error: ' + esc(s.error) + '</div>' : '') +
-    '</div>';
-  }).join('');
-  box.innerHTML = '<div class="muted" style="margin-bottom:10px;">Run: <span class="mono">' + esc(data.run.runId) + '</span> · 状态: ' + esc(data.run.status) + '</div>' + (stepsHtml || '<div class="muted">无步骤</div>');
+  const res = await api('/api/runs/' + encodeURIComponent(runId));
+  document.getElementById('runDetail').innerHTML = (res.steps || []).map((s) => '<div class="step-item"><div><strong>[' + escapeHtml(s.stepType) + '] R' + s.round + (s.toolName ? ' · ' + escapeHtml(s.toolName) : '') + '</strong> <span class="muted">' + s.durationMs + 'ms</span></div><div class="mono" style="margin-top:4px;white-space:pre-wrap;">' + escapeHtml(s.resultSnippet || s.error || '') + '</div></div>').join('') || '<div class="muted">无步骤</div>';
 }
-async function loadConfig() {
-  const { data } = await api('/api/config');
-  if (!data.ok) return;
-  const l = data.config.llm;
-  document.getElementById('cfgMode').value = l.mode;
-  document.getElementById('cfgProvider').value = l.provider;
-  document.getElementById('cfgBaseUrl').value = l.baseUrl;
-  document.getElementById('cfgModel').value = l.model;
-  document.getElementById('cfgBudget').value = l.dailyTokenLimit;
-  document.getElementById('cfgPrompt').value = l.systemPrompt;
-  document.getElementById('cfgApiKey').value = '';
-  document.getElementById('cfgKeyState').textContent = l.hasApiKey ? '（已保存：' + l.apiKeyMasked + '）' : '（未配置）';
-  document.getElementById('cfgAdminState').textContent = data.config.security.hasAdminToken ? '已开启鉴权' : '未开启（仅限本机访问）';
+
+async function loadSettings() {
+  const res = await api('/api/config');
+  const llm = res.config.llm;
+  document.getElementById('cfgMode').value = llm.mode;
+  document.getElementById('cfgProvider').value = llm.provider;
+  document.getElementById('cfgBaseUrl').value = llm.baseUrl;
+  document.getElementById('cfgModel').value = llm.model;
+  document.getElementById('cfgApiKey').placeholder = llm.hasApiKey ? '已保存：' + llm.apiKeyMasked : '未配置';
+  document.getElementById('cfgDailyLimit').value = llm.dailyTokenLimit;
+  document.getElementById('cfgSystemPrompt').value = llm.systemPrompt;
+  document.getElementById('cfgAdminToken').placeholder = res.config.security.hasAdminToken ? '已设置密令（留空不改）' : '未设置';
 }
-async function saveConfig() {
-  const llm = {
-    mode: document.getElementById('cfgMode').value,
-    provider: document.getElementById('cfgProvider').value,
-    baseUrl: document.getElementById('cfgBaseUrl').value.trim(),
-    model: document.getElementById('cfgModel').value.trim(),
-    dailyTokenLimit: Number(document.getElementById('cfgBudget').value || 0),
-    systemPrompt: document.getElementById('cfgPrompt').value.trim(),
-  };
-  const key = document.getElementById('cfgApiKey').value.trim();
-  if (key) llm.apiKey = key;
-  const { data } = await api('/api/config', { method: 'POST', body: JSON.stringify({ llm }) });
-  if (!data.ok) return toast(data.error || '保存失败', true);
-  toast('配置已保存');
-  loadConfig(); loadHealth();
+async function saveSettings() {
+  try {
+    await api('/api/config', { method: 'POST', body: JSON.stringify({
+      llm: {
+        mode: document.getElementById('cfgMode').value,
+        provider: document.getElementById('cfgProvider').value,
+        baseUrl: document.getElementById('cfgBaseUrl').value.trim(),
+        model: document.getElementById('cfgModel').value.trim(),
+        apiKey: document.getElementById('cfgApiKey').value.trim(),
+        dailyTokenLimit: Number(document.getElementById('cfgDailyLimit').value || 0),
+        systemPrompt: document.getElementById('cfgSystemPrompt').value.trim(),
+      },
+      security: { adminToken: document.getElementById('cfgAdminToken').value.trim() },
+    }) });
+    document.getElementById('cfgApiKey').value = '';
+    document.getElementById('cfgAdminToken').value = '';
+    alert('设置已保存');
+    refreshHealth();
+    loadSettings();
+  } catch (e) { alert(e.message); }
 }
-async function clearApiKey() {
-  await api('/api/config', { method: 'POST', body: JSON.stringify({ llm: { clearApiKey: true, mode: 'demo' } }) });
-  toast('已清除 API Key 并切回演练模式');
-  loadConfig(); loadHealth();
+async function saveTokenAndRefresh() {
+  setToken(document.getElementById('adminTokenInput').value.trim());
+  await refreshHealth();
 }
-async function saveAdminToken() {
-  const t = document.getElementById('cfgAdminToken').value.trim();
-  if (!t) return toast('请输入新密令', true);
-  const { data } = await api('/api/config', { method: 'POST', body: JSON.stringify({ security: { adminToken: t } }) });
-  if (!data.ok) return toast(data.error || '设置失败', true);
-  localStorage.setItem(TOKEN_KEY, t);
-  document.getElementById('tokenInput').value = t;
-  document.getElementById('cfgAdminToken').value = '';
-  toast('管理密令已开启');
-  loadConfig();
+async function refreshHealth() {
+  try {
+    const h = await api('/api/health');
+    const b = document.getElementById('modeBadge');
+    b.className = 'badge ' + (h.mode === 'live' ? 'live' : 'demo');
+    b.textContent = h.mode === 'live' ? '真实模型' : '离线演练';
+    refreshPendingTickets();
+  } catch (e) { appendMsg('sys', '连接失败：' + e.message); }
 }
-async function clearAdminToken() {
-  await api('/api/config', { method: 'POST', body: JSON.stringify({ security: { clearAdminToken: true } }) });
-  localStorage.removeItem(TOKEN_KEY);
-  document.getElementById('tokenInput').value = '';
-  toast('已关闭管理密令鉴权');
-  loadConfig();
-}
-function refreshAll() { loadHealth(); loadGrants(); loadSnapshots(); loadTrash(); loadRuns(); loadConfig(); }
-refreshAll();
+
+document.getElementById('adminTokenInput').value = getToken();
+appendMsg('bot', '你好，我是 PinoBot v${version}。当前支持拟人社交外核、钉钉/飞书免公网长连接、安全文件沙箱与回收站冲突回滚、worker_threads 隔离插件工坊与静态市场。点击右上角「新手 3 分钟向导」快速上手！');
+refreshHealth();
 </script>
 </body>
 </html>`;

@@ -2,7 +2,7 @@
 
 > 取自 Pinocchio（木偶成真）意象：**让原本静止的程序像真人在使用聊天软件一样“活过来”**——懂群聊节奏、会看懂上下文与表情、又能受控调用多步工具帮你查改本地/服务器文件、联网搜索和定制插件的跨平台拟人化 AI Agent。
 
-- **当前状态**：M1 已完成（核心内核 + 文件沙箱与回收站冲突回滚 + 联网工具 + 本地/无头 WebUI 管理台，tag `v0.1.0`）；待启动 M2（钉钉 Stream 免公网长连接 + 拟人社交外核）
+- **当前状态**：M1~M4 已全部实现完成（tag `v0.1.0` → `v0.2.0` → `v0.3.0` → `v0.4.0`），等待统一验收；31/31 测试通过，64/64 离线评测通过（详见 [离线评测报告](docs/离线评测报告.md)）
 - **立项日期**：2026-12-29
 - **首发渠道**：钉钉（Stream 模式免公网长连接 + 互动审批卡片），随后扩展飞书（WebSocket 长连接）
 - **产品形态**：同核双形态（Win / macOS / Linux 轮椅桌面端 + Linux 无头服务端 / Docker）
@@ -43,18 +43,26 @@ projects/02-pinobot/
   _tmp/                     ← 临时文件，任务结束清空
 ```
 
-## 本地一键启动（M1）
+## 本地一键启动与验证（M1~M4）
 
 ```sh
 cd projects/02-pinobot
 pnpm install
-pnpm build
-pnpm test   # 运行全部单元与端到端 HTTP 集成测试（14/14，零 Token）
-pnpm start  # 默认监听 http://127.0.0.1:3210（内置离线演练模式，填入 API Key 可切真实模型）
+pnpm build   # 编译全部 7 个 workspace 包（core/tools/adapters/plugin-host/webui/server/desktop）
+pnpm test    # 运行全量单元与端到端集成测试（31/31，零 Token）
+pnpm eval    # 运行 64 用例离线行为与红队安全评测并生成 docs/离线评测报告.md
+pnpm backup  # SQLite 在线热备份（VACUUM INTO）与 user-plugins ZIP 归档
+pnpm start   # 默认监听 http://127.0.0.1:3210（内置离线演练模式，支持 3 分钟新手向导）
 ```
+
+### 双形态部署
+
+- **Linux 无头服务端（Docker）**：`docker compose up -d --build`（默认绑定 `127.0.0.1:3210`，挂公网反代前请务必配置 `adminToken`）
+- **Electron 桌面端（Win/macOS/Linux）**：在 `apps/desktop` 安装 `electron` 后可执行 `npx electron dist/main.js` 或使用 `electron-builder` 打包 `.exe` / `.dmg` / `.AppImage`
 
 ## 文档入口
 
-- [架构设计与接口契约（v0.2.0 定稿基线）](docs/架构设计与接口契约.md)
+- [架构设计与接口契约（v0.4.0）](docs/架构设计与接口契约.md)
+- [离线评测报告（64/64 通过）](docs/离线评测报告.md)
 - [技术栈与选型说明](docs/技术栈与选型说明.md)（全栈技术清单与选型 Trade-off）
-- [工程难点与面试复盘指南](docs/工程难点与面试复盘指南.md)（竞品对比、8 大隐藏工程问题与解法、简历 STAR 模板）
+- [工程难点与面试复盘指南](docs/工程难点与面试复盘指南.md)（竞品对比、8 大隐藏工程问题与解法、已回填实测数据的简历 STAR 模板）

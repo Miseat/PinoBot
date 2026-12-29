@@ -1,13 +1,15 @@
 {
   "name": "@pinobot/webui",
-  "version": "0.1.0",
-  "description": "PinoBot 管理台 API 与零外链单页控制台（对话审批、授权目录、回收站还原、Trace 回放、模型设置）",
+  "version": "0.4.0",
+  "description": "PinoBot 管理台 API 与零外链单页控制台（对话审批、授权目录、回收站还原、插件工坊、静态市场、通道与记忆、Trace 回放、模型设置、新手向导）",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "license": "MIT",
   "dependencies": {
     "@pinobot/core": "workspace:*",
-    "@pinobot/tools": "workspace:*"
+    "@pinobot/tools": "workspace:*",
+    "@pinobot/adapters": "workspace:*",
+    "@pinobot/plugin-host": "workspace:*"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
