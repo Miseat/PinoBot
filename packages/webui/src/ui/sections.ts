@@ -2,31 +2,96 @@
  * PinoBot WebUI 四区 12 页 HTML 骨架（方案 1：四区标准运维版）。
  */
 
-export const WEBUI_SIDEBAR_HTML = `
-  <nav>
-    <div class="nav-group">工作台</div>
-    <button class="active" data-tab="overview" onclick="switchTab('overview', this)"><span>总览</span></button>
-    <button data-tab="chat" onclick="switchTab('chat', this)">
-      <span>对话与审批</span><span id="pendingCountBadge" class="badge pending" style="display:none">0</span>
-    </button>
+export function buildSidebarHtml(version: string): string {
+  return `
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark" title="PinoBot · 木偶成真">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="6" y1="3.5" x2="18" y2="3.5"/>
+          <line x1="12" y1="2" x2="12" y2="7.5"/>
+          <line x1="7.5" y1="3.5" x2="9.5" y2="9"/>
+          <line x1="16.5" y1="3.5" x2="14.5" y2="9"/>
+          <circle cx="12" cy="11" r="3.4"/>
+          <circle cx="12" cy="11" r="0.8" fill="#fff" stroke="none"/>
+          <path d="M8.5 19.5c0-2.2 1.6-3.8 3.5-3.8s3.5 1.6 3.5 3.8"/>
+          <line x1="12" y1="14.4" x2="12" y2="15.7"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <strong>PinoBot</strong>
+        <span>ATELIER v${version}</span>
+      </div>
+    </div>
 
-    <div class="nav-group">通道与拟人</div>
-    <button data-tab="channels" onclick="switchTab('channels', this)"><span>通道接入</span></button>
-    <button data-tab="persona" onclick="switchTab('persona', this)"><span>人设与分群配置</span></button>
-    <button data-tab="memory" onclick="switchTab('memory', this)"><span>记忆库</span></button>
+    <nav>
+      <div class="nav-group">工作台</div>
+      <button class="active" data-tab="overview" data-title="总览" onclick="switchTab('overview', this)">
+        <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span class="nav-label">总览</span>
+      </button>
+      <button data-tab="chat" data-title="对话与审批" onclick="switchTab('chat', this)">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span class="nav-label">对话与审批</span>
+        <span id="pendingCountBadge" class="badge pending" style="display:none">0</span>
+      </button>
 
-    <div class="nav-group">沙箱与扩展</div>
-    <button data-tab="sandbox" onclick="switchTab('sandbox', this)"><span>文件沙箱</span></button>
-    <button data-tab="builder" onclick="switchTab('builder', this)"><span>插件工坊</span></button>
-    <button data-tab="market" onclick="switchTab('market', this)"><span>插件市场</span></button>
+      <div class="nav-group">通道与拟人</div>
+      <button data-tab="channels" data-title="通道接入" onclick="switchTab('channels', this)">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83"/></svg>
+        <span class="nav-label">通道接入</span>
+      </button>
+      <button data-tab="persona" data-title="人设与分群配置" onclick="switchTab('persona', this)">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span class="nav-label">人设与分群配置</span>
+      </button>
+      <button data-tab="memory" data-title="记忆库" onclick="switchTab('memory', this)">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+        <span class="nav-label">记忆库</span>
+      </button>
 
-    <div class="nav-group">观测与运维</div>
-    <button data-tab="monitor" onclick="switchTab('monitor', this)"><span>监控统计</span></button>
-    <button data-tab="trace" onclick="switchTab('trace', this)"><span>Trace 回放</span></button>
-    <button data-tab="logs" onclick="switchTab('logs', this)"><span>实时日志</span></button>
-    <button data-tab="settings" onclick="switchTab('settings', this)"><span>模型与安全设置</span></button>
-  </nav>
+      <div class="nav-group">沙箱与扩展</div>
+      <button data-tab="sandbox" data-title="文件沙箱" onclick="switchTab('sandbox', this)">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span class="nav-label">文件沙箱</span>
+      </button>
+      <button data-tab="builder" data-title="插件工坊" onclick="switchTab('builder', this)">
+        <svg class="ico" viewBox="0 0 24 24"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>
+        <span class="nav-label">插件工坊</span>
+      </button>
+      <button data-tab="market" data-title="插件市场" onclick="switchTab('market', this)">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18M16 10a4 4 0 0 1-8 0"/></svg>
+        <span class="nav-label">插件市场</span>
+      </button>
+
+      <div class="nav-group">观测与运维</div>
+      <button data-tab="monitor" data-title="监控统计" onclick="switchTab('monitor', this)">
+        <svg class="ico" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+        <span class="nav-label">监控统计</span>
+      </button>
+      <button data-tab="trace" data-title="Trace 回放" onclick="switchTab('trace', this)">
+        <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+        <span class="nav-label">Trace 回放</span>
+      </button>
+      <button data-tab="logs" data-title="实时日志" onclick="switchTab('logs', this)">
+        <svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span class="nav-label">实时日志</span>
+      </button>
+      <button data-tab="settings" data-title="模型与安全设置" onclick="switchTab('settings', this)">
+        <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span class="nav-label">模型与安全设置</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-footer">
+      <div class="sys-line"><span class="pulse"></span>木偶已苏醒 · 运行中</div>
+      <div>SQLite · 3 通道 · 零依赖</div>
+    </div>
+  </aside>
 `;
+}
+
+export const WEBUI_SIDEBAR_HTML = buildSidebarHtml('0.5.0');
 
 export const WEBUI_SECTIONS_HTML = `
     <!-- 1. 总览 -->
@@ -43,22 +108,22 @@ export const WEBUI_SECTIONS_HTML = `
       </div>
 
       <div class="grid-4">
-        <div class="kpi">
+        <div class="kpi" style="--kpi-bar:var(--primary)">
           <div class="kpi-label"><span>今日调用</span><span>runs</span></div>
           <div class="kpi-value" id="ovTodayCalls">0</div>
           <div class="kpi-sub" id="ovTodaySub">成功 0 · 失败 0 · 待审批 0</div>
         </div>
-        <div class="kpi">
+        <div class="kpi" style="--kpi-bar:var(--ok)">
           <div class="kpi-label"><span>成功率</span><span>目标 ≥99%</span></div>
           <div class="kpi-value" id="ovSuccessRate">100%</div>
           <div class="kpi-sub" id="ovFailSub">失败率 0.0%</div>
         </div>
-        <div class="kpi">
+        <div class="kpi" style="--kpi-bar:var(--accent)">
           <div class="kpi-label"><span>KV Cache 命中率</span><span>前缀复用</span></div>
           <div class="kpi-value" id="ovCacheRate">0.0%</div>
           <div class="kpi-sub" id="ovCacheSub">命中 0 / 输入 0</div>
         </div>
-        <div class="kpi">
+        <div class="kpi" style="--kpi-bar:var(--warn)">
           <div class="kpi-label"><span>预估成本（今日）</span><span>CNY</span></div>
           <div class="kpi-value" id="ovCost">¥0.0000</div>
           <div class="kpi-sub" id="ovLatencySub">平均耗时 0ms · 插件 0</div>

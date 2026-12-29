@@ -38,7 +38,11 @@ function switchTab(id, btn) {
   document.querySelectorAll('nav button').forEach((el) => el.classList.remove('active'));
   const target = document.getElementById('tab-' + id);
   if (target) target.classList.add('active');
-  if (btn) btn.classList.add('active');
+  if (btn) {
+    btn.classList.add('active');
+    const crumb = document.getElementById('crumbTitle');
+    if (crumb && btn.dataset && btn.dataset.title) crumb.textContent = btn.dataset.title;
+  }
 
   if (logTimer && id !== 'logs') { clearInterval(logTimer); logTimer = null; }
   if (id === 'overview') loadOverview();
@@ -76,7 +80,7 @@ function renderTrendSvg(daily) {
   if (!svg) return;
   const rows = Array.isArray(daily) ? daily : [];
   if (rows.length === 0) {
-    svg.innerHTML = '<text x="360" y="105" text-anchor="middle" fill="#94a3b8" font-size="13">暂无调用记录，去「对话与审批」发一条消息试试吧</text>';
+    svg.innerHTML = '<text x="360" y="105" text-anchor="middle" fill="#9a8b7a" font-size="13">暂无调用记录，去「对话与审批」发一条消息试试吧</text>';
     return;
   }
   const w = 720, h = 210, padL = 44, padR = 20, padT = 20, padB = 34;
@@ -88,17 +92,22 @@ function renderTrendSvg(daily) {
     return { x, y, r };
   });
   const line = pts.map((p) => p.x.toFixed(1) + ',' + p.y.toFixed(1)).join(' ');
+  const firstX = pts[0].x.toFixed(1);
+  const lastX = pts[pts.length - 1].x.toFixed(1);
+  const baseY = (h - padB).toFixed(1);
+  const area = 'M' + firstX + ',' + pts[0].y.toFixed(1) + ' ' + pts.slice(1).map((p) => 'L' + p.x.toFixed(1) + ',' + p.y.toFixed(1)).join(' ') + ' L' + lastX + ',' + baseY + ' L' + firstX + ',' + baseY + ' Z';
+  const defs = '<defs><linearGradient id="pinoAreaGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#d98236" stop-opacity="0.26"/><stop offset="100%" stop-color="#d98236" stop-opacity="0.01"/></linearGradient></defs>';
   const grid = [0, 0.5, 1].map((t) => {
     const y = h - padB - t * (h - padT - padB);
     const val = Math.round(maxY * t);
-    return '<line x1="' + padL + '" y1="' + y + '" x2="' + (w - padR) + '" y2="' + y + '" stroke="#e2e8f0" stroke-dasharray="4 4"/>'
-      + '<text x="' + (padL - 8) + '" y="' + (y + 4) + '" text-anchor="end" fill="#64748b" font-size="11">' + val + '</text>';
+    return '<line x1="' + padL + '" y1="' + y + '" x2="' + (w - padR) + '" y2="' + y + '" stroke="#e8e0d5" stroke-dasharray="4 4"/>'
+      + '<text x="' + (padL - 8) + '" y="' + (y + 4) + '" text-anchor="end" fill="#827262" font-size="11">' + val + '</text>';
   }).join('');
   const dots = pts.map((p) =>
-    '<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="4" fill="#2563eb"><title>' + escapeHtml(p.r.date) + ': ' + p.r.totalRuns + ' 次</title></circle>'
-    + '<text x="' + p.x.toFixed(1) + '" y="' + (h - 10) + '" text-anchor="middle" fill="#64748b" font-size="10">' + escapeHtml(p.r.date.slice(5)) + '</text>'
+    '<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="4.5" fill="#c26a27" stroke="#fffdf9" stroke-width="2"><title>' + escapeHtml(p.r.date) + ': ' + p.r.totalRuns + ' 次</title></circle>'
+    + '<text x="' + p.x.toFixed(1) + '" y="' + (h - 10) + '" text-anchor="middle" fill="#827262" font-size="10.5">' + escapeHtml(p.r.date.slice(5)) + '</text>'
   ).join('');
-  svg.innerHTML = grid + '<polyline fill="none" stroke="#2563eb" stroke-width="2.5" points="' + line + '"/>' + dots;
+  svg.innerHTML = defs + grid + '<path d="' + area + '" fill="url(#pinoAreaGrad)"/>' + '<polyline fill="none" stroke="#c26a27" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" points="' + line + '"/>' + dots;
 }
 
 async function loadOverview() {
@@ -631,7 +640,7 @@ async function refreshHealth() {
     const h = await api('/api/health');
     const b = document.getElementById('modeBadge');
     b.className = 'badge ' + (h.mode === 'live' ? 'live' : 'demo');
-    b.textContent = h.mode === 'live' ? '真实模型' : '离线演练';
+    b.innerHTML = '<span class="mode-dot"></span>' + (h.mode === 'live' ? '真实模型' : '离线演练');
     refreshPendingTickets();
   } catch (e) { appendMsg('sys', '连接失败：' + e.message); }
 }
