@@ -6,7 +6,13 @@ import path from 'node:path';
 import { PinoSqliteStore } from '../../core/dist/index.js';
 import { LocalFileSandbox } from '../../tools/dist/index.js';
 import { PluginHost, PluginMarketplaceClient } from '../../plugin-host/dist/index.js';
-import { PinoConfigStore, createWebUiServer, renderWebUiHtml } from '../dist/index.js';
+import {
+  PinoConfigStore,
+  clearBalanceCache,
+  createWebUiServer,
+  fetchAccountBalance,
+  renderWebUiHtml,
+} from '../dist/index.js';
 
 async function startTestServer() {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'pinobot-webui-'));
@@ -318,4 +324,234 @@ test('WebUI v0.5.0: 监控统计/CSV导出、分群覆盖规则与实时日志�
 test('renderWebUiHtml: 正确嵌入版本号', () => {
   const html = renderWebUiHtml('0.5.0');
   assert.match(html, /v0\.5\.0/);
+  assert.match(html, /id="authBanner"/);
+  assert.match(html, /id="groupConfigModal"/);
+  assert.match(html, /id="ovBalanceValue"/);
+  assert.match(html, /id="ovBalanceTag"/);
+  assert.doesNotMatch(html, /id="pluginCountBadge"/);
+  assert.match(html, /id="builderPluginCount"/);
+  assert.match(html, /id="chatSessionList"/);
+  assert.match(html, /id="memFilterGroup"/);
+  assert.match(html, /id="monTrendSvg"/);
+});
+
+test('WebUI API: 余额接口、群目录、记忆按群筛选、多会话分栏与自动命名', async () => {
+  const env = await startTestServer();
+  try {
+    const bal = await (await fetch(`${env.baseUrl}/api/monitor/balance`)).json();
+    assert.equal(bal.ok, true);
+    assert.ok(bal.balance && typeof bal.balance.supported === 'boolean');
+
+    // 写入群配置与两条群记忆
+    await fetch(`${env.baseUrl}/api/groups/overrides`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        overrides: [{ channel: 'qq-onebot', conversationId: 'group:10086', label: '测试主群', groupName: '主群真名', enabled: true }],
+      }),
+    });
+    await fetch(`${env.baseUrl}/api/memories`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'qq-onebot', scopeKind: 'group', scopeId: '10086', category: 'fact', content: 'A群记忆' }),
+    });
+    await fetch(`${env.baseUrl}/api/memories`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'qq-onebot', scopeKind: 'group', scopeId: '10087', category: 'fact', content: 'B群记忆' }),
+    });
+
+    const cat = await (await fetch(`${env.baseUrl}/api/groups/catalog`)).json();
+    assert.equal(cat.ok, true);
+    const g1 = cat.groups.find((g) => g.groupId === '10086');
+    assert.ok(g1);
+    assert.equal(g1.label, '测试主群');
+    assert.equal(g1.groupName, '主群真名');
+
+    const memsFiltered = await (await fetch(`${env.baseUrl}/api/memories?channel=qq-onebot&scopeKind=group&scopeId=10086`)).json();
+    assert.equal(memsFiltered.total, 1);
+    assert.equal(memsFiltered.memories[0].content, 'A群记忆');
+
+    // 多会话创建、发送自动命名、查询、改名与删除
+    const sRes = await (await fetch(`${env.baseUrl}/api/chat/sessions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+    assert.equal(sRes.ok, true);
+    const sid = sRes.session.sessionId;
+    const chatRes = await (await fetch(`${env.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: sid, text: '帮我查一下今天的天气情况', origin: 'local-webui', channel: 'local-webui' }),
+    })).json();
+    assert.equal(chatRes.ok, true);
+    assert.equal(chatRes.sessionId, sid);
+    assert.ok(chatRes.sessionTitle && chatRes.sessionTitle !== '新对话');
+
+    const listMsgs = await (await fetch(`${env.baseUrl}/api/chat/sessions/${sid}/messages`)).json();
+    assert.equal(listMsgs.messages.length, 2);
+
+    const renRes = await (await fetch(`${env.baseUrl}/api/chat/sessions/${sid}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '天气查询' }),
+    })).json();
+    assert.equal(renRes.session.title, '天气查询');
+
+    const delRes = await (await fetch(`${env.baseUrl}/api/chat/sessions/${sid}`, { method: 'DELETE' })).json();
+    assert.equal(delRes.ok, true);
+  } finally {
+    await env.close();
+  }
+});
+
+test('WebUI API: chatStyle、temperature、maxOutputTokens 与分群频率字段持久化及 /api/styles', async () => {
+  const env = await startTestServer();
+  try {
+    const saveRes = await (await fetch(`${env.baseUrl}/api/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        llm: { temperature: 0.9, maxOutputTokens: 600 },
+        social: { proactiveMessageThreshold: 8, proactiveReplyProbability: 0.8, proactivePseudoRandomStep: 0.02, proactiveMinIntervalSeconds: 10 },
+        chatStyle: {
+          enabled: true,
+          skillDir: 'data/chat-styles',
+          primaryStyle: 'northern-netizen-chat',
+          extraStyles: [{ style: 'naruto-mobile-chat', probability: 0.3, maxChars: 60, maxLines: 3 }],
+          glossary: [{ term: 'ml', meaning: 'master love' }],
+          bannedPatterns: ['首先', '作为AI'],
+          replacements: [{ from: '……', to: '...' }],
+          stripMarkdown: true,
+          stripTrailingPeriod: true,
+        },
+        groupOverrides: [{
+          channel: 'qq-onebot',
+          conversationId: 'group:900900',
+          enabled: true,
+          proactiveInGroup: true,
+          proactiveMessageThreshold: 20,
+          proactiveReplyProbability: 0.25,
+          proactiveMinIntervalSeconds: 15,
+          enablePrimaryStyle: false,
+        }],
+      }),
+    })).json();
+    assert.equal(saveRes.ok, true);
+    assert.equal(saveRes.config.llm.temperature, 0.9);
+    assert.equal(saveRes.config.llm.maxOutputTokens, 600);
+    assert.equal(saveRes.config.social.proactiveMessageThreshold, 8);
+    assert.equal(saveRes.config.chatStyle.enabled, true);
+    assert.equal(saveRes.config.chatStyle.primaryStyle, 'northern-netizen-chat');
+    assert.equal(saveRes.config.chatStyle.extraStyles[0].style, 'naruto-mobile-chat');
+    assert.equal(saveRes.config.groupOverrides[0].proactiveMessageThreshold, 20);
+    assert.equal(saveRes.config.groupOverrides[0].enablePrimaryStyle, false);
+
+    const stylesRes = await (await fetch(`${env.baseUrl}/api/styles`)).json();
+    assert.equal(stylesRes.ok, true);
+    assert.ok(Array.isArray(stylesRes.styles));
+  } finally {
+    await env.close();
+  }
+});
+
+test('balance-client: 智能识别余额/额度/API不支持并防止 Key 串厂', async () => {
+  // 1) DeepSeek 官方 -> balance
+  clearBalanceCache();
+  const ds = await fetchAccountBalance(
+    { provider: 'deepseek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', apiKey: 'sk-ds-12345678' },
+    {
+      forceRefresh: true,
+      fetchImpl: async (url) => {
+        assert.equal(String(url), 'https://api.deepseek.com/user/balance');
+        return new Response(JSON.stringify({
+          balance_infos: [{ currency: 'CNY', total_balance: '12.34', granted_balance: '2.00', topped_up_balance: '10.34' }],
+        }), { status: 200 });
+      },
+    },
+  );
+  assert.equal(ds.supported, true);
+  assert.equal(ds.kind, 'balance');
+  assert.equal(ds.providerLabel, 'DeepSeek');
+  assert.equal(ds.balances[0].total, 12.34);
+
+  // 2) provider=deepseek 但 baseUrl 为第三方域名 -> 绝不能请求 api.deepseek.com
+  clearBalanceCache();
+  const calledUrls = [];
+  const relayUnsupported = await fetchAccountBalance(
+    { provider: 'deepseek', baseUrl: 'https://relay.example.test/v1', model: 'deepseek-chat', apiKey: 'sk-relay-87654321' },
+    {
+      forceRefresh: true,
+      fetchImpl: async (url) => {
+        calledUrls.push(String(url));
+        return new Response('Not Found', { status: 404 });
+      },
+    },
+  );
+  assert.ok(calledUrls.every((u) => !u.includes('api.deepseek.com')));
+  assert.equal(relayUnsupported.supported, false);
+  assert.equal(relayUnsupported.kind, 'unsupported');
+
+  // 3) OpenRouter 子 Key: /credits 403 -> 自动降级 /auth/key 返回 quota
+  clearBalanceCache();
+  const orQuota = await fetchAccountBalance(
+    { provider: 'openai', baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini', apiKey: 'sk-or-11223344' },
+    {
+      forceRefresh: true,
+      fetchImpl: async (url) => {
+        if (String(url).includes('/credits')) return new Response('{}', { status: 403 });
+        return new Response(JSON.stringify({ data: { limit: 10, usage: 2.5, limit_remaining: 7.5 } }), { status: 200 });
+      },
+    },
+  );
+  assert.equal(orQuota.supported, true);
+  assert.equal(orQuota.kind, 'quota');
+  assert.equal(orQuota.quota.remaining, 7.5);
+  assert.equal(orQuota.quota.total, 10);
+
+  // 4) 自定义 One-API 兼容中转站 -> quota（有限额度 + 无限额度）
+  clearBalanceCache();
+  const oneApi = await fetchAccountBalance(
+    { provider: 'openai', baseUrl: 'https://oneapi.example.test/v1', model: 'gpt-4o', apiKey: 'sk-one-99887766' },
+    {
+      forceRefresh: true,
+      fetchImpl: async (url) => {
+        if (String(url).includes('/subscription')) {
+          return new Response(JSON.stringify({ hard_limit_usd: 50 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ total_usage: 1250 }), { status: 200 });
+      },
+    },
+  );
+  assert.equal(oneApi.supported, true);
+  assert.equal(oneApi.kind, 'quota');
+  assert.equal(oneApi.quota.total, 50);
+  assert.equal(oneApi.quota.used, 12.5);
+  assert.equal(oneApi.quota.remaining, 37.5);
+
+  clearBalanceCache();
+  const oneApiUnlimited = await fetchAccountBalance(
+    { provider: 'openai', baseUrl: 'https://oneapi.example.test/v1', model: 'gpt-4o', apiKey: 'sk-one-unlimited' },
+    {
+      forceRefresh: true,
+      fetchImpl: async () => new Response(JSON.stringify({ unlimited_quota: true }), { status: 200 }),
+    },
+  );
+  assert.equal(oneApiUnlimited.supported, true);
+  assert.equal(oneApiUnlimited.kind, 'quota');
+  assert.equal(oneApiUnlimited.quota.unlimited, true);
+
+  // 5) Gemini / OpenAI 官方 -> 零网络请求直接 unsupported
+  clearBalanceCache();
+  let unexpectedCalls = 0;
+  const gem = await fetchAccountBalance(
+    { provider: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-2.5-flash', apiKey: 'AIza-test' },
+    { forceRefresh: true, fetchImpl: async () => { unexpectedCalls += 1; return new Response('{}', { status: 200 }); } },
+  );
+  const oai = await fetchAccountBalance(
+    { provider: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o', apiKey: 'sk-oai-test' },
+    { forceRefresh: true, fetchImpl: async () => { unexpectedCalls += 1; return new Response('{}', { status: 200 }); } },
+  );
+  assert.equal(unexpectedCalls, 0);
+  assert.equal(gem.supported, false);
+  assert.equal(gem.kind, 'unsupported');
+  assert.equal(oai.supported, false);
+  assert.equal(oai.kind, 'unsupported');
 });

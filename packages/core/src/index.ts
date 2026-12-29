@@ -102,3 +102,12 @@ export {
   DEFAULT_PROACTIVE_DIRECT_CONFIG,
   ProactiveDirectScheduler,
 } from './social/proactive-direct';
+export {
+  ChatStyleEngine,
+  DEFAULT_CHAT_STYLE_CONFIG,
+  filterStyledReply,
+  stripMarkdownText,
+  type ChatStyleEngineOptions,
+  type FilterStyledReplyOptions,
+  type ResolvedChatStyle,
+} from './social/chat-style';

@@ -1,6 +1,6 @@
 {
   "name": "@pinobot/desktop",
-  "version": "0.1.0",
+  "version": "0.1.1-1",
   "description": "PinoBot Electron 桌面轻壳（Win/macOS/Linux 双击即用，单实例锁、系统托盘常驻、开机自启与内置随机空闲端口 Core 服务）",
   "main": "dist/main.js",
   "types": "dist/desktop-shell.d.ts",

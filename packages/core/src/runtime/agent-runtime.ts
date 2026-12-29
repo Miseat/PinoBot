@@ -69,9 +69,11 @@ export interface PinoAgentRuntimeOptions {
   defaultDeadlineMs?: number;
   /** 审批单默认有效期（毫秒，默认 30 分钟） */
   defaultApprovalTtlMs?: number;
-  /** 长任务拟人先回执（Ack-first）触发阈值（默认 6000ms 或进入第 2 轮） */
+  /** 长任务拟人先回执（Ack-first）触发阈值（默认 5000ms） */
   ackThresholdMs?: number;
   onSlowRunAck?: (info: { runId: string; channel: ChannelType; conversationId: string; round: number }) => Promise<void> | void;
+  setTimeoutFn?: (fn: () => void, ms: number) => any;
+  clearTimeoutFn?: (handle: any) => void;
   now?: () => number;
 }
 
@@ -138,6 +140,8 @@ export class PinoAgentRuntime {
   private readonly defaultApprovalTtlMs: number;
   private readonly ackThresholdMs: number;
   private readonly onSlowRunAck?: PinoAgentRuntimeOptions['onSlowRunAck'];
+  private readonly setTimeoutFn: (fn: () => void, ms: number) => any;
+  private readonly clearTimeoutFn: (handle: any) => void;
   private readonly now: () => number;
   private readonly registry = new Map<string, AgentTool>();
 
@@ -150,8 +154,10 @@ export class PinoAgentRuntime {
     this.defaultMaxRounds = Math.max(1, Math.min(12, options.defaultMaxRounds ?? 6));
     this.defaultDeadlineMs = Math.max(2000, options.defaultDeadlineMs ?? 60_000);
     this.defaultApprovalTtlMs = Math.max(1000, options.defaultApprovalTtlMs ?? 30 * 60_000);
-    this.ackThresholdMs = Math.max(500, options.ackThresholdMs ?? 6_000);
+    this.ackThresholdMs = Math.max(500, options.ackThresholdMs ?? 5_000);
     this.onSlowRunAck = options.onSlowRunAck;
+    this.setTimeoutFn = options.setTimeoutFn || ((fn, ms) => setTimeout(fn, ms));
+    this.clearTimeoutFn = options.clearTimeoutFn || ((handle) => clearTimeout(handle));
     this.now = options.now || (() => Date.now());
     if (Array.isArray(options.tools)) {
       for (const tool of options.tools) {
@@ -567,47 +573,34 @@ export class PinoAgentRuntime {
     traces: ToolTraceEntry[],
   ): Promise<AgentRunOutcome> {
     const loopStartedAt = this.now();
+    let finished = false;
     let ackSent = false;
+    let ackTimer: any = null;
+    let ackPromise: Promise<void> | null = null;
     let actionGuardRetried = false;
 
-    while (snapshot.round < snapshot.maxRounds) {
-      const elapsed = this.now() - loopStartedAt;
-      const remainingMs = snapshot.deadlineMs - elapsed;
-      if (remainingMs <= 0) {
-        snapshot.status = 'failed';
-        this.store.updateRun({
-          runId: snapshot.runId,
-          status: 'failed',
-          round: snapshot.round,
-          tainted: snapshot.taintedByUntrustedInput,
-          snapshot: null,
-          usage: snapshot.usage,
-          error: 'deadline-exceeded',
-          endedAt: this.now(),
-        });
-        return {
-          runId: snapshot.runId,
-          status: 'failed',
-          tainted: snapshot.taintedByUntrustedInput,
-          rounds: snapshot.round,
-          usage: snapshot.usage,
-          traces,
-          error: 'deadline-exceeded',
-        };
+    const cancelAckTimer = () => {
+      if (ackTimer !== null) {
+        this.clearTimeoutFn(ackTimer);
+        ackTimer = null;
       }
+    };
 
-      if (!ackSent && this.onSlowRunAck && (snapshot.round >= 1 || elapsed >= this.ackThresholdMs)) {
-        ackSent = true;
+    const triggerAck = (round: number) => {
+      if (finished || ackSent || !this.onSlowRunAck) return;
+      ackSent = true;
+      cancelAckTimer();
+      ackPromise = (async () => {
         try {
-          await this.onSlowRunAck({
+          await this.onSlowRunAck!({
             runId: snapshot.runId,
             channel: snapshot.channel,
             conversationId: snapshot.conversationId,
-            round: snapshot.round + 1,
+            round: Math.max(1, round),
           });
           this.store.appendStep({
             runId: snapshot.runId,
-            round: snapshot.round + 1,
+            round: Math.max(1, round),
             stepType: 'ack',
             resultSnippet: 'ack-first sent',
             ok: true,
@@ -617,18 +610,74 @@ export class PinoAgentRuntime {
         } catch {
           // 回执失败不影响主执行
         }
-      }
+      })();
+    };
 
-      snapshot.round += 1;
-      const llmStartedAt = this.now();
-      const llmRes = await this.llm({
-        system: snapshot.system,
-        user: '',
-        messages: snapshot.messages,
-        tools: toolList.length > 0 ? toToolSchemas(toolList) : undefined,
-        toolChoice: toolList.length > 0 ? 'auto' : undefined,
-        timeoutMs: Math.max(1000, remainingMs),
-      });
+    if (this.onSlowRunAck) {
+      ackTimer = this.setTimeoutFn(() => {
+        triggerAck(Math.max(1, snapshot.round));
+      }, this.ackThresholdMs);
+      if (ackTimer && typeof ackTimer.unref === 'function') {
+        ackTimer.unref();
+      }
+    }
+
+    try {
+      while (snapshot.round < snapshot.maxRounds) {
+        const elapsed = this.now() - loopStartedAt;
+        const remainingMs = snapshot.deadlineMs - elapsed;
+        if (remainingMs <= 0) {
+          snapshot.status = 'failed';
+          this.store.updateRun({
+            runId: snapshot.runId,
+            status: 'failed',
+            round: snapshot.round,
+            tainted: snapshot.taintedByUntrustedInput,
+            snapshot: null,
+            usage: snapshot.usage,
+            error: 'deadline-exceeded',
+            endedAt: this.now(),
+          });
+          return {
+            runId: snapshot.runId,
+            status: 'failed',
+            tainted: snapshot.taintedByUntrustedInput,
+            rounds: snapshot.round,
+            usage: snapshot.usage,
+            traces,
+            error: 'deadline-exceeded',
+          };
+        }
+
+        if (!ackSent && this.onSlowRunAck && elapsed >= this.ackThresholdMs) {
+          triggerAck(snapshot.round + 1);
+          if (ackPromise) await ackPromise;
+        }
+
+        snapshot.round += 1;
+        const isFinalWrapRound = snapshot.round >= snapshot.maxRounds && traces.length > 0;
+        const activeTools = isFinalWrapRound
+          ? toolList.filter((t) => t.terminal === true)
+          : toolList;
+        const lastMsg = snapshot.messages[snapshot.messages.length - 1];
+        const requestMessages = isFinalWrapRound && lastMsg?.role === 'tool'
+          ? [
+              ...snapshot.messages,
+              {
+                role: 'user' as const,
+                content: '系统提示：已达到本轮最大工具调用步数，请直接根据上方已获取的工具结果汇总回复用户，不要再调用新的查询工具。',
+              },
+            ]
+          : snapshot.messages;
+        const llmStartedAt = this.now();
+        const llmRes = await this.llm({
+          system: snapshot.system,
+          user: '',
+          messages: requestMessages,
+          tools: activeTools.length > 0 ? toToolSchemas(activeTools) : undefined,
+          toolChoice: activeTools.length > 0 ? 'auto' : undefined,
+          timeoutMs: Math.max(1000, remainingMs),
+        });
       const llmDurationMs = Math.max(0, this.now() - llmStartedAt);
       mergeUsage(snapshot.usage, llmRes.usage);
 
@@ -949,6 +998,13 @@ export class PinoAgentRuntime {
           continue;
         }
 
+        if (tool.terminal) {
+          cancelAckTimer();
+          if (ackPromise) {
+            await ackPromise;
+          }
+        }
+
         const execRes = await this.runSingleTool(tool, call.args, call.id, snapshot.round, ctx, remainingMs);
         traces.push(execRes.trace);
         completedOutputs[call.id] = execRes.output;
@@ -1020,28 +1076,35 @@ export class PinoAgentRuntime {
           content: completedOutputs[call.id] ?? JSON.stringify({ ok: false, error: 'missing-tool-output' }),
         });
       }
-      snapshot.updatedAt = this.now();
-    }
+        snapshot.updatedAt = this.now();
+      }
 
-    snapshot.status = 'failed';
-    this.store.updateRun({
-      runId: snapshot.runId,
-      status: 'failed',
-      round: snapshot.round,
-      tainted: snapshot.taintedByUntrustedInput,
-      snapshot: null,
-      usage: snapshot.usage,
-      error: 'max-rounds-exceeded',
-      endedAt: this.now(),
-    });
-    return {
-      runId: snapshot.runId,
-      status: 'failed',
-      tainted: snapshot.taintedByUntrustedInput,
-      rounds: snapshot.round,
-      usage: snapshot.usage,
-      traces,
-      error: 'max-rounds-exceeded',
-    };
+      snapshot.status = 'failed';
+      this.store.updateRun({
+        runId: snapshot.runId,
+        status: 'failed',
+        round: snapshot.round,
+        tainted: snapshot.taintedByUntrustedInput,
+        snapshot: null,
+        usage: snapshot.usage,
+        error: 'max-rounds-exceeded',
+        endedAt: this.now(),
+      });
+      return {
+        runId: snapshot.runId,
+        status: 'failed',
+        tainted: snapshot.taintedByUntrustedInput,
+        rounds: snapshot.round,
+        usage: snapshot.usage,
+        traces,
+        error: 'max-rounds-exceeded',
+      };
+    } finally {
+      finished = true;
+      cancelAckTimer();
+      if (ackPromise) {
+        await ackPromise;
+      }
+    }
   }
 }

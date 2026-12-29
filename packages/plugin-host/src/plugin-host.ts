@@ -78,9 +78,10 @@ export class PluginHost {
     this.sandbox = options.sandbox;
     this.sendMessageFn = options.sendMessageFn;
     this.reservedTools = new Set(options.reservedToolNames || [
-      'list_dir', 'search_files', 'read_file', 'create_file', 'patch_file',
+      'list_workspace_grants', 'list_dir', 'search_files', 'read_file', 'create_file', 'patch_file',
       'soft_delete', 'list_trash', 'restore_from_trash', 'rollback_snapshot',
       'web_search', 'read_webpage', 'send_message', 'search_memory', 'save_memory',
+      'list_known_groups', 'peek_group_context', 'send_to_group',
     ]);
     this.initTimeoutMs = Math.max(100, options.initTimeoutMs ?? 5_000);
     this.callTimeoutMs = Math.max(100, options.callTimeoutMs ?? 10_000);

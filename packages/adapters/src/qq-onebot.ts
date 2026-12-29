@@ -484,6 +484,34 @@ export class QqOneBotAdapter implements ChannelAdapter {
     return this.sendAction('set_group_kick', { group_id: gid, user_id: uid, reject_add_request: false });
   }
 
+  isGroupAllowed(groupId: string): boolean {
+    const gid = String(groupId || '').replace(/^group:/, '').trim();
+    if (!gid) return false;
+    return this.groupWhitelistSet.size === 0 || this.groupWhitelistSet.has(gid);
+  }
+
+  async listGroups(timeoutMs = 2000): Promise<Array<{ id: string; name: string }>> {
+    if (!this.ws || this.status !== 'connected') {
+      return [];
+    }
+    this.echoSeq += 1;
+    const echo = `pino_ob_${this.now()}_${this.echoSeq}`;
+    try {
+      const ackPromise = this.waitForEcho(echo, timeoutMs);
+      this.ws.send(JSON.stringify({ action: 'get_group_list', params: {}, echo }));
+      const ack = await ackPromise;
+      const list = Array.isArray(ack?.data) ? ack.data : [];
+      return list
+        .map((item: any) => ({
+          id: String(item?.group_id ?? item?.id ?? '').trim(),
+          name: String(item?.group_name ?? item?.name ?? '').trim(),
+        }))
+        .filter((g: { id: string; name: string }) => Boolean(g.id));
+    } catch {
+      return [];
+    }
+  }
+
   async sendApprovalCard(
     conversationId: string,
     payload: ApprovalCardPayload,

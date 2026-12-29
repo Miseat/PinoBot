@@ -8,6 +8,7 @@ import {
   LocalFileSandbox,
   SNAPSHOT_DIR_NAME,
   TRASH_DIR_NAME,
+  createFileSandboxTools,
   decodeBingUrl,
   isBlockedSsrfHost,
   parseBingHtml,
@@ -302,4 +303,54 @@ test('Web 工具: SSRF 内网/云元数据地址拦截与 Bing URL 解码解析'
   assert.equal(parsed[0].title, 'Example Title');
   assert.equal(parsed[0].url, 'https://example.org/hello?a=1');
   assert.equal(parsed[0].snippet, 'Snippet body text');
+});
+
+test('FileSandbox: list_workspace_grants 工具空目录提示与按 origin 过滤 + 未授权报错附带目录清单', async () => {
+  // 1) 空授权目录场景
+  const emptyStore = new PinoSqliteStore(':memory:');
+  const emptySandbox = new LocalFileSandbox({ store: emptyStore });
+  const emptyTools = createFileSandboxTools(emptySandbox);
+  const grantsTool = emptyTools.find((t) => t.name === 'list_workspace_grants');
+  assert.ok(grantsTool);
+  const emptyOut = JSON.parse(await grantsTool.execute({}, {
+    runId: 'r_e', origin: 'owner-direct', channel: 'qq-onebot', conversationId: 'private:1',
+    senderId: '1', senderRole: 'owner', taintedByUntrustedInput: false,
+    signal: new AbortController().signal, traceId: 't_e',
+  }));
+  assert.equal(emptyOut.ok, true);
+  assert.equal(emptyOut.count, 0);
+  assert.match(emptyOut.hint, /安全与目录授权/);
+  await assert.rejects(
+    () => emptySandbox.listDir('/', 'owner-direct'),
+    /不在任何已授权工作目录.*尚未配置任何授权目录/,
+  );
+  emptyStore.close();
+
+  // 2) 有授权目录场景：按 origin 过滤且未授权报错附带可用目录清单
+  const env = await setupSandbox();
+  try {
+    const tools = createFileSandboxTools(env.sandbox);
+    const listGrantsTool = tools.find((t) => t.name === 'list_workspace_grants');
+    const ownerRes = JSON.parse(await listGrantsTool.execute({}, {
+      runId: 'r_o', origin: 'owner-direct', channel: 'qq-onebot', conversationId: 'private:1',
+      senderId: '1', senderRole: 'owner', taintedByUntrustedInput: false,
+      signal: new AbortController().signal, traceId: 't_o',
+    }));
+    assert.equal(ownerRes.count, 1);
+    assert.equal(ownerRes.grants[0].label, '工作区');
+
+    const groupRes = JSON.parse(await listGrantsTool.execute({}, {
+      runId: 'r_g', origin: 'group', channel: 'qq-onebot', conversationId: 'group:1',
+      senderId: '2', senderRole: 'member', taintedByUntrustedInput: false,
+      signal: new AbortController().signal, traceId: 't_g',
+    }));
+    assert.equal(groupRes.count, 0);
+
+    await assert.rejects(
+      () => env.sandbox.listDir(env.outsideDir, 'owner-direct'),
+      /不在任何已授权工作目录.*当前可用授权目录：工作区/,
+    );
+  } finally {
+    await env.cleanup();
+  }
 });

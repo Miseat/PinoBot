@@ -34,6 +34,13 @@ export function renderWebUiHtml(version: string): string {
       </div>
     </header>
     <main>
+      <div id="authBanner" class="auth-banner" style="display:none;">
+        <div>
+          <strong>需要管理密令才能读取配置：</strong>
+          <span id="authBannerText">当前控制台已启用访问鉴权（adminToken）。请在右上角输入管理密令并点击「验证连接」。</span>
+        </div>
+        <button class="btn primary sm" onclick="focusTokenInput()">去输入密令</button>
+      </div>
       ${WEBUI_SECTIONS_HTML}
     </main>
   </div>

@@ -325,4 +325,55 @@ export const WEBUI_STYLES = `
     display: inline-block; padding: 2px 7px; margin: 2px 4px 2px 0; border-radius: 6px;
     background: var(--primary-soft); color: var(--primary-soft-ink); font-size: 11px; font-weight: 500;
   }
+  .auth-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    margin-bottom: 16px; padding: 12px 16px; border-radius: var(--radius);
+    background: #fff3e3; border: 1px solid #e0a86b; color: #5c3415; font-size: 13px;
+  }
+  .token-input.needs-auth {
+    border-color: #c26a27 !important; box-shadow: 0 0 0 3px rgba(194, 106, 39, 0.22);
+  }
+  /* 对话与审批左侧多会话分栏 */
+  .chat-layout { display: grid; grid-template-columns: 248px minmax(0, 1fr); gap: 14px; height: calc(100vh - 122px); min-height: 460px; }
+  .chat-sidebar {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow);
+  }
+  .chat-sidebar-head { padding: 10px 12px; border-bottom: 1px solid var(--border); display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+  .chat-session-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+  .chat-sess-item {
+    border: 1px solid transparent; border-radius: 10px; padding: 8px 10px; cursor: pointer;
+    display: flex; flex-direction: column; gap: 3px; background: transparent; transition: all 0.14s ease;
+  }
+  .chat-sess-item:hover { background: var(--panel-subtle); border-color: var(--border); }
+  .chat-sess-item.active { background: var(--primary-soft); border-color: #e4ba8d; }
+  .chat-sess-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .chat-sess-title { font-size: 13px; font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .chat-sess-ops { display: none; gap: 4px; flex-shrink: 0; }
+  .chat-sess-item:hover .chat-sess-ops, .chat-sess-item.active .chat-sess-ops { display: flex; }
+  .chat-sess-ops button { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 11px; padding: 1px 4px; border-radius: 4px; }
+  .chat-sess-ops button:hover { background: rgba(0,0,0,0.06); color: var(--ink); }
+  .chat-sess-meta { font-size: 11px; color: var(--muted); }
+  .chat-main { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .chat-main .chat-messages { flex: 1; min-height: 0; }
+  /* 分群配置弹窗 */
+  .modal.modal-lg { max-width: 860px; }
+  .modal-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin: 12px 0 14px 0; padding-bottom: 8px; flex-wrap: wrap; }
+  .modal-tabs button {
+    border: 1px solid transparent; background: transparent; color: var(--muted);
+    padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 500;
+  }
+  .modal-tabs button.active { background: var(--primary-soft); color: var(--primary-soft-ink); border-color: #e4ba8d; }
+  .modal-pane { display: none; }
+  .modal-pane.active { display: block; }
+  .grp-remark-tag {
+    display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px;
+    background: var(--primary-soft); color: var(--primary-soft-ink); font-size: 11px; font-weight: 500;
+  }
+  .chart-legend { display: flex; gap: 14px; align-items: center; font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .chart-legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+  @media (max-width: 860px) {
+    .chat-layout { grid-template-columns: 1fr; height: auto; }
+    .chat-sidebar { max-height: 200px; }
+  }
 `;

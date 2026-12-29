@@ -284,6 +284,16 @@ test('QqOneBotAdapter: 段数组/CQ码双解析、表情标记、群白名单、
             });
           });
         }
+        if (parsed.echo && parsed.action === 'get_group_list') {
+          queueMicrotask(() => {
+            wsInstance.emitMessage({
+              status: 'ok',
+              retcode: 0,
+              data: [{ group_id: 90001, group_name: '测试交流群' }],
+              echo: parsed.echo,
+            });
+          });
+        }
       };
       return wsInstance;
     },
@@ -307,6 +317,10 @@ test('QqOneBotAdapter: 段数组/CQ码双解析、表情标记、群白名单、
     message: [{ type: 'text', data: { text: '你好' } }],
   });
   assert.equal(events.filter((e) => e.type === 'message').length, 0);
+
+  // 2.5) get_group_list 拉取群名
+  const groups = await adapter.listGroups(500);
+  assert.deepEqual(groups, [{ id: '90001', name: '测试交流群' }]);
 
   // 3) 段数组解析：@bot + reply + sticker + text
   wsInstance.emitMessage({

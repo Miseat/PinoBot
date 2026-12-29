@@ -29,7 +29,7 @@ const DEFAULT_BASE_URL: Record<ProviderConfig['provider'], string> = {
 };
 
 function isRetryableStatus(status: number): boolean {
-  return status === 429 || status === 502 || status === 503 || status === 504;
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
 }
 
 function isTransientNetworkError(err: any): boolean {

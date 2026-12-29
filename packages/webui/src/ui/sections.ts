@@ -124,9 +124,9 @@ export const WEBUI_SECTIONS_HTML = `
           <div class="kpi-sub" id="ovCacheSub">命中 0 / 输入 0</div>
         </div>
         <div class="kpi" style="--kpi-bar:var(--warn)">
-          <div class="kpi-label"><span>预估成本（今日）</span><span>CNY</span></div>
-          <div class="kpi-value" id="ovCost">¥0.0000</div>
-          <div class="kpi-sub" id="ovLatencySub">平均耗时 0ms · 插件 0</div>
+          <div class="kpi-label"><span id="ovBalanceLabel">余额 / 额度</span><span id="ovBalanceTag">API</span></div>
+          <div class="kpi-value" id="ovBalanceValue">--</div>
+          <div class="kpi-sub" id="ovBalanceSub">今日消耗 ¥0.0000 · 平均耗时 0ms</div>
         </div>
       </div>
 
@@ -140,10 +140,28 @@ export const WEBUI_SECTIONS_HTML = `
 
       <div class="card">
         <div class="row" style="justify-content:space-between;margin-bottom:8px;">
-          <h2 style="margin:0;">最近 7 天调用趋势</h2>
-          <button class="btn sm" onclick="switchTabById('monitor')">查看详细监控 →</button>
+          <div>
+            <h2 style="margin:0;">调用趋势</h2>
+            <div class="chart-legend">
+              <span><i style="background:#c26a27;"></i>调用次数</span>
+              <span><i style="background:#1e876d;"></i><span id="ovTrendSecLabel">Token 消耗</span></span>
+            </div>
+          </div>
+          <div class="row">
+            <select id="ovTrendRange" onchange="loadOverviewTrend()">
+              <option value="today">今日（24 小时）</option>
+              <option value="7" selected>最近 7 天</option>
+              <option value="14">最近 14 天</option>
+              <option value="30">最近 30 天</option>
+            </select>
+            <select id="ovTrendMetric" onchange="loadOverviewTrend()">
+              <option value="tokens" selected>副线：Token</option>
+              <option value="cost">副线：金额 CNY</option>
+            </select>
+            <button class="btn sm" onclick="switchTabById('monitor')">查看详细监控 →</button>
+          </div>
         </div>
-        <svg id="ovTrendSvg" class="chart-svg" viewBox="0 0 720 210"></svg>
+        <svg id="ovTrendSvg" class="chart-svg" viewBox="0 0 760 220"></svg>
       </div>
 
       <div class="card">
@@ -158,28 +176,37 @@ export const WEBUI_SECTIONS_HTML = `
       </div>
     </section>
 
-    <!-- 2. 对话与审批 -->
+    <!-- 2. 对话与审批（左侧多会话分栏） -->
     <section id="tab-chat" class="tab">
-      <div class="chat-box">
-        <div id="chatMessages" class="chat-messages"></div>
-        <div class="card" style="margin:0;padding:10px 12px;">
-          <div class="row" style="margin-bottom:8px;">
-            <label class="muted">模拟身份：</label>
-            <select id="originSelect">
-              <option value="local-webui|local-webui">本机控制台（local-webui）</option>
-              <option value="owner-direct|dingtalk">钉钉主人私聊（owner-direct）</option>
-              <option value="group|dingtalk">钉钉群聊（group · 硬禁写删）</option>
-              <option value="owner-direct|qq-onebot">QQ 主人私聊（owner-direct）</option>
-              <option value="group|qq-onebot">QQ 群聊（group · 硬禁写删）</option>
-            </select>
-            <button class="btn sm" onclick="quickFill('列目录')">试试列目录</button>
-            <button class="btn sm" onclick="quickFill('查看回收站')">查回收站</button>
-            <button class="btn sm" onclick="quickFill('掷骰子 d20')">掷骰子(需插件)</button>
-            <button class="btn sm" onclick="refreshPendingTickets()">刷新审批单</button>
+      <div class="chat-layout">
+        <aside class="chat-sidebar">
+          <div class="chat-sidebar-head">
+            <strong style="font-size:13px;">历史对话</strong>
+            <button class="btn primary sm" onclick="createNewChatSession()">+ 新对话</button>
           </div>
-          <div class="row" style="flex-wrap:nowrap;">
-            <input id="chatInput" style="flex:1;" placeholder="输入消息或命令，回车发送..." onkeydown="if(event.key==='Enter')sendChat()" />
-            <button class="btn primary" onclick="sendChat()">发送</button>
+          <div id="chatSessionList" class="chat-session-list"></div>
+        </aside>
+        <div class="chat-main">
+          <div id="chatMessages" class="chat-messages"></div>
+          <div class="card" style="margin:0;padding:10px 12px;">
+            <div class="row" style="margin-bottom:8px;">
+              <label class="muted">模拟身份：</label>
+              <select id="originSelect">
+                <option value="local-webui|local-webui">本机控制台（local-webui）</option>
+                <option value="owner-direct|dingtalk">钉钉主人私聊（owner-direct）</option>
+                <option value="group|dingtalk">钉钉群聊（group · 硬禁写删）</option>
+                <option value="owner-direct|qq-onebot">QQ 主人私聊（owner-direct）</option>
+                <option value="group|qq-onebot">QQ 群聊（group · 硬禁写删）</option>
+              </select>
+              <button class="btn sm" onclick="quickFill('列目录')">试试列目录</button>
+              <button class="btn sm" onclick="quickFill('查看回收站')">查回收站</button>
+              <button class="btn sm" onclick="quickFill('掷骰子 d20')">掷骰子(需插件)</button>
+              <button class="btn sm" onclick="refreshPendingTickets()">刷新审批单</button>
+            </div>
+            <div class="row" style="flex-wrap:nowrap;">
+              <input id="chatInput" style="flex:1;" placeholder="输入消息或命令，回车发送..." onkeydown="if(event.key==='Enter')sendChat()" />
+              <button class="btn primary" onclick="sendChat()">发送</button>
+            </div>
           </div>
         </div>
       </div>
@@ -239,7 +266,7 @@ export const WEBUI_SECTIONS_HTML = `
           <div class="field"><label>机器人 QQ 号（selfId，用于精准判定 @）</label><input id="qqSelfId" placeholder="可选，收到事件后也会自动学习" /></div>
           <div class="field"><label>主人 QQ 号（逗号分隔，审批与私聊权限）</label><input id="qqOwners" /></div>
         </div>
-        <div class="field"><label>群白名单（逗号分隔，留空表示监听所有群）</label><input id="qqGroupWhitelist" placeholder="例如：1103369527, 343850842" /></div>
+        <div class="field"><label>群白名单（逗号分隔，留空表示监听所有群）</label><input id="qqGroupWhitelist" placeholder="例如：100001, 100002" /></div>
       </div>
     </section>
 
@@ -261,6 +288,14 @@ export const WEBUI_SECTIONS_HTML = `
           <div class="field"><label>攒批最大消息数</label><input id="spBurstMaxMsgs" type="number" min="1" /></div>
           <div class="field"><label>目标锁定时长 TTL（ms）</label><input id="spLockTtl" type="number" min="1000" /></div>
           <div class="field"><label>慢任务先回执文案（Ack-first）</label><input id="spAckHint" /></div>
+          <div class="field"><label>主动发言消息阈值（条）</label><input id="spProactiveThreshold" type="number" min="0" placeholder="8" /></div>
+          <div class="field"><label>主动发言触发概率（0~1）</label><input id="spProactiveProb" type="number" step="0.05" min="0" max="1" placeholder="0.8" /></div>
+          <div class="field"><label>伪随机步进 / 最小冷却（秒）</label>
+            <div class="row" style="gap:6px;">
+              <input id="spProactiveStep" type="number" step="0.01" min="0" max="1" placeholder="0.01" style="flex:1;" />
+              <input id="spProactiveMinInterval" type="number" min="0" placeholder="10" style="flex:1;" />
+            </div>
+          </div>
         </div>
         <div class="row" style="justify-content:space-between;">
           <label><input type="checkbox" id="spProactive" /> 全局默认开启群聊主动攒批接话</label>
@@ -269,33 +304,47 @@ export const WEBUI_SECTIONS_HTML = `
       </div>
 
       <div class="card">
-        <h2>分群独立覆盖配置</h2>
-        <p class="muted" style="margin-top:0;">按通道 + 会话/群 ID 覆盖全局设置（支持单群静音停用、独立开关主动接话、或设置专属人设）。QQ 群会话 ID 格式：<span class="mono">group:群号</span>。</p>
-        <div class="grid-3">
-          <div class="field"><label>通道</label>
-            <select id="goChannel">
-              <option value="qq-onebot">qq-onebot</option>
-              <option value="dingtalk">dingtalk</option>
-              <option value="feishu">feishu</option>
-            </select>
-          </div>
-          <div class="field"><label>群/会话 ID</label><input id="goConvId" placeholder="例如：group:1103369527" /></div>
-          <div class="field"><label>备注名</label><input id="goLabel" placeholder="例如：技术交流群" /></div>
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <h2 style="margin:0;">聊天风格与去 AI 味（ChatStyle）</h2>
+          <span class="muted" id="styleAvailableLabel">已发现风格：-</span>
         </div>
-        <div class="row" style="margin-bottom:10px;">
-          <label><input type="checkbox" id="goEnabled" checked /> 启用该群</label>
-          <label>主动接话：
-            <select id="goProactive">
-              <option value="inherit">继承全局</option>
-              <option value="true">强制开启</option>
-              <option value="false">强制关闭</option>
-            </select>
-          </label>
-          <input id="goPersona" style="flex:1;min-width:200px;" placeholder="该群专属人设覆盖（可选）" />
-          <button class="btn primary sm" onclick="addGroupOverride()">添加 / 更新分群规则</button>
+        <div class="grid-3">
+          <div class="field"><label><input type="checkbox" id="csEnabled" /> 启用聊天风格引擎（硬排除控制台）</label></div>
+          <div class="field"><label>风格目录路径（skillDir）</label><input id="csSkillDir" placeholder="/app/data/chat-styles" /></div>
+          <div class="field"><label>主风格（primaryStyle · 静态前缀）</label><input id="csPrimaryStyle" placeholder="northern-netizen-chat" /></div>
+          <div class="field"><label>最大字数（maxChars）</label><input id="csMaxChars" type="number" min="10" /></div>
+          <div class="field"><label>最大行数（maxLines）</label><input id="csMaxLines" type="number" min="1" /></div>
+          <div class="field"><label>输出规范开关</label>
+            <div class="row" style="gap:10px;padding-top:6px;">
+              <label><input type="checkbox" id="csStripMd" /> 去 Markdown</label>
+              <label><input type="checkbox" id="csStripPeriod" /> 去句尾句号</label>
+            </div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field"><label>副风格（每行：<span class="mono">style:prob:maxChars:maxLines</span>）</label><textarea id="csExtraStyles" rows="2" placeholder="naruto-mobile-chat:0.3:60:3"></textarea></div>
+          <div class="field"><label>术语表（每行：<span class="mono">词条=释义</span>）</label><textarea id="csGlossary" rows="2" placeholder="ml=二游语境指 master love"></textarea></div>
+          <div class="field"><label>禁词 / AI 套话（每行或逗号分隔）</label><textarea id="csBannedPatterns" rows="2" placeholder="首先, 其次, 综上所述, 作为AI"></textarea></div>
+          <div class="field"><label>文本替换（每行：<span class="mono">原词=&gt;新词</span>）</label><textarea id="csReplacements" rows="2" placeholder="……=>..."></textarea></div>
+        </div>
+        <div class="row" style="justify-content:flex-end;">
+          <button class="btn primary sm" onclick="saveChatStyle()">保存聊天风格配置</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <div>
+            <h2 style="margin:0;">分群独立覆盖配置</h2>
+            <div class="muted">外层收起展示群号、群名与群备注；点击「配置」打开弹窗统一管理词表、黑白名单、群管开关、发言节奏与风格。</div>
+          </div>
+          <div class="row">
+            <button class="btn sm" onclick="refreshGroupCatalog(true)">同步群名</button>
+            <button class="btn primary sm" onclick="openGroupConfigModal(null)">+ 新增群配置</button>
+          </div>
         </div>
         <table>
-          <thead><tr><th>通道</th><th>会话 ID</th><th>备注</th><th>状态</th><th>主动接话</th><th>专属人设</th><th>操作</th></tr></thead>
+          <thead><tr><th>通道</th><th>群号</th><th>群名</th><th>群备注</th><th>状态</th><th>操作</th></tr></thead>
           <tbody id="groupOverridesBody"></tbody>
         </table>
       </div>
@@ -307,7 +356,10 @@ export const WEBUI_SECTIONS_HTML = `
 
       <div class="grid-2">
         <div class="card">
-          <h2>自动群管控（违禁词 / 黑名单）</h2>
+          <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+            <h2 style="margin:0;">全局自动群管控</h2>
+            <button class="btn sm" onclick="openGlobalModModal()">管理全局违禁词与黑名单</button>
+          </div>
           <div class="field"><label><input type="checkbox" id="modEnabled" /> 全局默认启用自动群管控（可按群覆盖）</label></div>
           <div class="grid-2">
             <div class="field"><label>违禁分阈值</label><input id="modScoreThreshold" type="number" min="1" /></div>
@@ -316,12 +368,20 @@ export const WEBUI_SECTIONS_HTML = `
             <div class="field"><label>禁言时长（分钟）</label><input id="modMuteMinutes" type="number" min="1" /></div>
             <div class="field"><label>踢人触发次数</label><input id="modKickThreshold" type="number" min="1" /></div>
           </div>
-          <div class="row" style="margin-bottom:10px;">
+          <div class="row" style="margin-bottom:8px;">
             <label><input type="checkbox" id="modAutoDelete" /> 自动撤回</label>
             <label><input type="checkbox" id="modSendNotice" /> 发送提醒</label>
             <label><input type="checkbox" id="modAutoMute" /> 自动禁言</label>
             <label><input type="checkbox" id="modAutoKick" /> 自动踢人</label>
+            <label><input type="checkbox" id="modDryRun" /> 演练模式(dryRun)</label>
+            <label><input type="checkbox" id="modBlockCard" /> 禁卡片</label>
+            <label><input type="checkbox" id="modBlockForward" /> 禁合并转发</label>
           </div>
+          <div class="grid-2">
+            <div class="field"><label>全局强关键词（每行：<span class="mono">词</span> 或 <span class="mono">词|分</span>）</label><textarea id="modStrongKeywords" rows="2"></textarea></div>
+            <div class="field"><label>全局白名单关键词（豁免词表拦截）</label><textarea id="modWhitelistKeywords" rows="2"></textarea></div>
+          </div>
+          <div class="field"><label>全局白名单用户 ID（逗号分隔）</label><input id="modWhitelistUsers" placeholder="例如：10001, 10002" /></div>
           <button class="btn primary sm" onclick="saveScenePolicies()">保存管控/表情/主动私发配置</button>
           <p class="muted" id="modSummaryLabel" style="margin:8px 0 0 0;">已配置违禁词 0 条 · 黑名单 0 条</p>
         </div>
@@ -357,7 +417,7 @@ export const WEBUI_SECTIONS_HTML = `
           <span class="muted" id="memTotalLabel">共 0 条</span>
         </div>
         <div class="row" style="margin-bottom:10px;">
-          <select id="memFilterChannel" onchange="loadMemories()">
+          <select id="memFilterChannel" onchange="onMemoryChannelChange()">
             <option value="">全部平台</option>
             <option value="global">全局（global）</option>
             <option value="qq-onebot">QQ（qq-onebot）</option>
@@ -371,11 +431,14 @@ export const WEBUI_SECTIONS_HTML = `
             <option value="group">群聊（group）</option>
             <option value="user">用户（user）</option>
           </select>
+          <select id="memFilterGroup" onchange="loadMemories()" style="min-width:190px;">
+            <option value="">全部群号</option>
+          </select>
           <input id="memSearch" style="flex:1;min-width:160px;" placeholder="搜索内容、分类、平台或对象ID..." onkeydown="if(event.key==='Enter')loadMemories()" />
           <button class="btn sm" onclick="loadMemories()">搜索</button>
         </div>
         <div class="row" style="margin-bottom:12px;">
-          <select id="memChannel">
+          <select id="memChannel" onchange="syncMemGroupDatalist()">
             <option value="global">global</option>
             <option value="qq-onebot">qq-onebot</option>
             <option value="dingtalk">dingtalk</option>
@@ -387,7 +450,8 @@ export const WEBUI_SECTIONS_HTML = `
             <option value="group">group</option>
             <option value="user">user</option>
           </select>
-          <input id="memScopeId" style="width:150px;" value="global" placeholder="群号或用户ID" />
+          <input id="memScopeId" list="memGroupDatalist" style="width:170px;" value="global" placeholder="群号或用户ID" />
+          <datalist id="memGroupDatalist"></datalist>
           <input id="memCategory" style="width:120px;" value="preference" placeholder="分类" />
           <input id="memContent" style="flex:1;min-width:200px;" placeholder="新增一条长期记忆，例如：主人偏好简洁中文总结" />
           <button class="btn primary sm" onclick="addMemory()">添加记忆</button>
@@ -462,7 +526,10 @@ export const WEBUI_SECTIONS_HTML = `
       </div>
       <div class="card">
         <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-          <h2 style="margin:0;">已安装插件（隔离 Worker 管理）</h2>
+          <div class="row">
+            <h2 style="margin:0;">已安装插件（隔离 Worker 管理）</h2>
+            <span class="badge" id="builderPluginCount">0 个插件</span>
+          </div>
           <button class="btn sm" onclick="loadPlugins()">刷新列表</button>
         </div>
         <table><thead><tr><th>插件</th><th>状态</th><th>权限</th><th>注册工具/命令</th><th>操作</th></tr></thead><tbody id="pluginsBody"></tbody></table>
@@ -524,6 +591,23 @@ export const WEBUI_SECTIONS_HTML = `
         <div class="kpi"><div class="kpi-label"><span>失败率</span><span>异常含冲突/超时</span></div><div class="kpi-value" id="monFailRate">0.0%</div><div class="kpi-sub" id="monTokensSub">Token 入 0 / 出 0</div></div>
         <div class="kpi"><div class="kpi-label"><span>KV Cache 命中率</span><span>前缀缓存</span></div><div class="kpi-value" id="monCacheRate">0.0%</div><div class="kpi-sub" id="monCacheSub">命中 0</div></div>
         <div class="kpi"><div class="kpi-label"><span>延迟分位 & 成本</span><span>ms / CNY</span></div><div class="kpi-value" id="monCost">¥0.0000</div><div class="kpi-sub" id="monLatencySub">P50 0 · P95 0 · P99 0</div></div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <div>
+            <h2 style="margin:0;">调用趋势</h2>
+            <div class="chart-legend">
+              <span><i style="background:#c26a27;"></i>调用次数</span>
+              <span><i style="background:#1e876d;"></i><span id="monTrendSecLabel">Token 消耗</span></span>
+            </div>
+          </div>
+          <select id="monTrendMetric" onchange="rerenderMonitorTrend()">
+            <option value="tokens" selected>副线：Token</option>
+            <option value="cost">副线：金额 CNY</option>
+          </select>
+        </div>
+        <svg id="monTrendSvg" class="chart-svg" viewBox="0 0 760 220"></svg>
       </div>
 
       <div class="grid-2">
@@ -600,6 +684,8 @@ export const WEBUI_SECTIONS_HTML = `
           <div class="field"><label>模型名</label><input id="cfgModel" placeholder="deepseek-chat" /></div>
           <div class="field"><label>API Key（留空保留原明文，绝不回传前端）</label><input id="cfgApiKey" type="password" /></div>
           <div class="field"><label>单会话日 Token 硬上限（0 表示不限）</label><input id="cfgDailyLimit" type="number" min="0" /></div>
+          <div class="field"><label>采样温度 Temperature（0~2）</label><input id="cfgTemperature" type="number" step="0.05" min="0" max="2" placeholder="0.7" /></div>
+          <div class="field"><label>最大输出 Token（maxOutputTokens）</label><input id="cfgMaxOutputTokens" type="number" min="64" placeholder="800" /></div>
         </div>
         <h3>Token 计费单价（用于总览与监控预估成本，元 / 百万 Token）</h3>
         <div class="grid-3">
@@ -638,6 +724,157 @@ export const WEBUI_WIZARD_HTML = `
     </div>
     <div class="row" style="justify-content:flex-end;margin-top:12px;">
       <button class="btn primary" onclick="closeWizard()">我知道了，开始使用</button>
+    </div>
+  </div>
+</div>
+
+<!-- 分群配置 4 页签大弹窗 -->
+<div id="groupConfigModal" class="modal-backdrop">
+  <div class="modal modal-lg">
+    <div class="row" style="justify-content:space-between;gap:10px;">
+      <div>
+        <h2 id="gmTitle" style="margin:0;">分群独立配置</h2>
+        <div class="muted" id="gmSubtitle"></div>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="gmEnabled" checked /> 启用该群</label>
+        <button class="btn sm" onclick="closeGroupConfigModal()">关闭</button>
+      </div>
+    </div>
+
+    <div class="grid-3" style="margin-top:12px;">
+      <div class="field"><label>通道</label>
+        <select id="gmChannel" onchange="onGmChannelChange()">
+          <option value="qq-onebot">qq-onebot</option>
+          <option value="dingtalk">dingtalk</option>
+          <option value="feishu">feishu</option>
+        </select>
+      </div>
+      <div class="field"><label>选择或输入群号</label>
+        <input id="gmGroupId" list="gmGroupDatalist" placeholder="例如：100001" />
+        <datalist id="gmGroupDatalist"></datalist>
+      </div>
+      <div class="field"><label>群备注名</label><input id="gmLabel" placeholder="例如：测试主群" /></div>
+    </div>
+
+    <div class="modal-tabs">
+      <button class="active" data-gmpane="gm-words" onclick="switchGmTab('gm-words', this)">词表与黑白名单</button>
+      <button data-gmpane="gm-mod" onclick="switchGmTab('gm-mod', this)">消息与自动管控</button>
+      <button data-gmpane="gm-ai" onclick="switchGmTab('gm-ai', this)">AI 对话与节奏</button>
+      <button data-gmpane="gm-style" onclick="switchGmTab('gm-style', this)">风格与表情包</button>
+    </div>
+
+    <div id="gm-words" class="modal-pane active">
+      <div class="grid-2">
+        <div>
+          <h3 style="margin-top:0;">本群违禁词（直连 SQLite）</h3>
+          <div class="row" style="margin-bottom:8px;">
+            <input id="gmNewWord" placeholder="关键词" style="flex:1;" />
+            <input id="gmNewWordScore" type="number" value="100" min="1" style="width:76px;" />
+            <button class="btn primary sm" onclick="addGroupModWord()">添加</button>
+          </div>
+          <table><thead><tr><th>关键词</th><th>分值</th><th>操作</th></tr></thead><tbody id="gmWordsBody"></tbody></table>
+        </div>
+        <div>
+          <h3 style="margin-top:0;">本群黑名单成员（直连 SQLite）</h3>
+          <div class="row" style="margin-bottom:8px;">
+            <input id="gmNewBlUser" placeholder="用户 ID" style="width:120px;" />
+            <input id="gmNewBlReason" placeholder="原因（可选）" style="flex:1;" />
+            <button class="btn primary sm" onclick="addGroupBlacklist()">拉黑</button>
+          </div>
+          <table><thead><tr><th>用户 ID</th><th>原因</th><th>操作</th></tr></thead><tbody id="gmBlacklistBody"></tbody></table>
+        </div>
+      </div>
+      <div class="grid-2" style="margin-top:12px;">
+        <div class="field"><label>本群强关键词（命中直处，每行 <span class="mono">词</span> 或 <span class="mono">词|分</span>）</label><textarea id="gmStrongKeywords" rows="3" placeholder="留空继承全局"></textarea></div>
+        <div class="field"><label>本群白名单关键词（豁免词表拦截，每行一个）</label><textarea id="gmWhitelistKeywords" rows="3" placeholder="留空继承全局"></textarea></div>
+      </div>
+      <div class="field"><label>本群白名单豁免用户 ID（逗号或换行分隔）</label><input id="gmWhitelistUsers" placeholder="留空继承全局" /></div>
+    </div>
+
+    <div id="gm-mod" class="modal-pane">
+      <div class="grid-3">
+        <div class="field"><label>自动群管控总开关</label><select id="gmModEnabled"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>演练模式（dryRun · 仅记录）</label><select id="gmModDryRun"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>禁卡片消息（json/xml）</label><select id="gmModBlockCard"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>禁合并转发（forward）</label><select id="gmModBlockForward"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>自动撤回违规消息</label><select id="gmModAutoDelete"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>发送违规提醒</label><select id="gmModSendNotice"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>自动禁言</label><select id="gmModAutoMute"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>自动踢人</label><select id="gmModAutoKick"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>入群审核</label><select id="gmModJoinReview"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>AI 语义管控</label><select id="gmModAiEnabled"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>AI 允许踢人提议</label><select id="gmModAiKick"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+      </div>
+      <div class="grid-3">
+        <div class="field"><label>违禁分阈值（留空继承）</label><input id="gmModScoreThreshold" type="number" min="1" /></div>
+        <div class="field"><label>统计窗口（分钟）</label><input id="gmModWindowMinutes" type="number" min="1" /></div>
+        <div class="field"><label>禁言触发次数</label><input id="gmModMuteThreshold" type="number" min="1" /></div>
+        <div class="field"><label>禁言时长（分钟）</label><input id="gmModMuteMinutes" type="number" min="1" /></div>
+        <div class="field"><label>踢人触发次数</label><input id="gmModKickThreshold" type="number" min="1" /></div>
+      </div>
+    </div>
+
+    <div id="gm-ai" class="modal-pane">
+      <div class="grid-3">
+        <div class="field"><label>主动接话（AI 旁听）</label><select id="gmProactive"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>伪随机步进开关</label><select id="gmPseudoRandom"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>冷却提示开关</label><select id="gmCooldownNotice"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>复读机开关</label><select id="gmRepeater"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>自动学习记忆</label><select id="gmMemAutoLearn"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+      </div>
+      <div class="grid-4">
+        <div class="field"><label>发言阈值（条）</label><input id="gmMsgThreshold" type="number" min="0" /></div>
+        <div class="field"><label>触发概率（0~1）</label><input id="gmReplyProb" type="number" step="0.05" min="0" max="1" /></div>
+        <div class="field"><label>伪随机步进</label><input id="gmPseudoStep" type="number" step="0.01" min="0" max="1" /></div>
+        <div class="field"><label>最小冷却（秒）</label><input id="gmMinInterval" type="number" min="0" /></div>
+      </div>
+      <div class="field"><label>本群专属人设覆盖（留空继承全局人设）</label><textarea id="gmPersona" rows="4" placeholder="例如：你是群里一只简洁友善的机器人..."></textarea></div>
+    </div>
+
+    <div id="gm-style" class="modal-pane">
+      <div class="grid-2">
+        <div class="field"><label>表情包随机补发</label><select id="gmMemeEnabled"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+        <div class="field"><label>停用全部聊天风格</label><select id="gmDisableStyleAll"><option value="inherit">继承全局</option><option value="true">禁用本群风格</option><option value="false">允许使用</option></select></div>
+        <div class="field"><label>启用主风格</label><select id="gmEnablePrimaryStyle"><option value="inherit">继承全局</option><option value="true">开启</option><option value="false">关闭主风格</option></select></div>
+        <div class="field"><label>本群主风格覆盖</label><select id="gmPrimaryStyleOverride"><option value="">继承全局主风格</option></select></div>
+      </div>
+      <div class="field"><label>本群副风格覆盖（每行：<span class="mono">style:prob:maxChars:maxLines</span>，留空继承全局）</label><textarea id="gmExtraStylesOverride" rows="3" placeholder="naruto-mobile-chat:0.3:60:3"></textarea></div>
+    </div>
+
+    <div class="row" style="justify-content:flex-end;margin-top:16px;padding-top:12px;border-top:1px solid var(--border);">
+      <button class="btn" onclick="closeGroupConfigModal()">取消</button>
+      <button class="btn primary" onclick="saveGroupConfigModal()">保存本群配置</button>
+    </div>
+  </div>
+</div>
+
+<!-- 全局违禁词与黑名单弹窗 -->
+<div id="globalModModal" class="modal-backdrop">
+  <div class="modal modal-lg">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+      <h2 style="margin:0;">全局违禁词与黑名单管理</h2>
+      <button class="btn sm" onclick="closeGlobalModModal()">关闭</button>
+    </div>
+    <div class="grid-2">
+      <div>
+        <h3 style="margin-top:0;">全局违禁词</h3>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="glbNewWord" placeholder="关键词" style="flex:1;" />
+          <input id="glbNewWordScore" type="number" value="100" min="1" style="width:76px;" />
+          <button class="btn primary sm" onclick="addGlobalModWord()">添加</button>
+        </div>
+        <table><thead><tr><th>关键词</th><th>分值</th><th>操作</th></tr></thead><tbody id="glbWordsBody"></tbody></table>
+      </div>
+      <div>
+        <h3 style="margin-top:0;">全局黑名单用户</h3>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="glbNewBlUser" placeholder="用户 ID" style="width:120px;" />
+          <input id="glbNewBlReason" placeholder="原因（可选）" style="flex:1;" />
+          <button class="btn primary sm" onclick="addGlobalBlacklist()">拉黑</button>
+        </div>
+        <table><thead><tr><th>用户 ID</th><th>原因</th><th>操作</th></tr></thead><tbody id="glbBlacklistBody"></tbody></table>
+      </div>
     </div>
   </div>
 </div>

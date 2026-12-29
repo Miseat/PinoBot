@@ -16,6 +16,7 @@ import * as path from 'node:path';
 import { ChannelManager } from '@pinobot/adapters';
 import {
   ChatProvider,
+  ChatStyleEngine,
   GroupModerationEngine,
   MemePickerService,
   PinoAgentRuntime,
@@ -93,7 +94,11 @@ export async function startServer(opts: StartServerOptions = {}): Promise<void> 
         apiKey: cfg.apiKey,
         model: cfg.model,
       });
-      return provider.chat(req);
+      return provider.chat({
+        ...req,
+        temperature: req.temperature ?? cfg.temperature,
+        maxTokens: req.maxTokens ?? cfg.maxOutputTokens,
+      });
     }
     return demoLlm(req);
   };
@@ -121,6 +126,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<void> 
   const logBuffer = new PinoLogBuffer(1000);
   const moderationEngine = new GroupModerationEngine({ store, policy: pubCfg.moderation });
   const memePicker = new MemePickerService({ policy: pubCfg.meme });
+  const chatStyleEngine = new ChatStyleEngine({ policy: pubCfg.chatStyle, baseDir: homeRoot });
   coordinator = new SocialCoordinator({
     store,
     runtime,
@@ -132,6 +138,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<void> 
       || pubCfg.channels.qqOneBot.proactiveInGroup,
     moderation: moderationEngine,
     memePicker,
+    chatStyle: chatStyleEngine,
   });
   coordinator.updateSocialPolicy(pubCfg.social);
   coordinator.setGroupOverrides(pubCfg.groupOverrides);
@@ -165,7 +172,10 @@ export async function startServer(opts: StartServerOptions = {}): Promise<void> 
     qqOneBot: chCfg.qqOneBot,
   });
   proactiveScheduler.start();
-  logBuffer.info('server', `启动完成，已发现插件 ${loadedPlugins.length} 个，表情包 ${memePicker.count()} 张`);
+  logBuffer.info(
+    'server',
+    `启动完成，已发现插件 ${loadedPlugins.length} 个，表情包 ${memePicker.count()} 张，风格 ${chatStyleEngine.listAvailableStyles().length} 个（主风格: ${pubCfg.chatStyle.primaryStyle || '未设'}）`,
+  );
   logBuffer.info('channels', `通道状态: ${statuses.map((s) => `${s.channel}=${s.status}`).join(', ')}`);
 
   server.listen(port, host, () => {

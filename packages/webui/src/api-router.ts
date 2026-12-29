@@ -33,6 +33,7 @@ import {
   createWebSearchTool,
   type LocalFileSandbox,
 } from '@pinobot/tools';
+import { fetchAccountBalance } from './balance-client';
 import type { PinoConfigStore } from './config-store';
 import { createDemoBuilderLlmCaller, createDemoLlmCaller } from './demo-llm';
 import { PinoLogBuffer, type LogLevel } from './log-buffer';
@@ -132,7 +133,11 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
         apiKey: cfg.apiKey,
         model: cfg.model,
       });
-      return provider.chat(req);
+      return provider.chat({
+        ...req,
+        temperature: req.temperature ?? cfg.temperature,
+        maxTokens: req.maxTokens ?? cfg.maxOutputTokens,
+      });
     }
     return demoLlm(req);
   };
@@ -147,7 +152,11 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
         apiKey: cfg.apiKey,
         model: cfg.model,
       });
-      return provider.chat(req);
+      return provider.chat({
+        ...req,
+        temperature: req.temperature ?? cfg.temperature,
+        maxTokens: req.maxTokens ?? cfg.maxOutputTokens,
+      });
     }
     return demoBuilderLlm(req);
   };
@@ -286,6 +295,7 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
             moderation: body?.moderation,
             meme: body?.meme,
             proactiveDirect: body?.proactiveDirect,
+            chatStyle: body?.chatStyle,
           });
           if (coordinator) {
             const internal = configStore.getInternalConfig();
@@ -294,6 +304,7 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
             coordinator.setGroupOverrides(internal.groupOverrides);
             coordinator.moderation?.updatePolicy(internal.moderation);
             coordinator.memePicker?.updatePolicy(internal.meme);
+            coordinator.chatStyle?.updatePolicy(internal.chatStyle);
           }
           if (proactiveScheduler) {
             proactiveScheduler.updateConfig(configStore.getInternalConfig().proactiveDirect);
@@ -302,6 +313,88 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
           sendJson(res, 200, { ok: true, config: updated });
           return;
         }
+      }
+
+      // 2.2 已扫描聊天风格列表
+      if (pathname === '/api/styles' && method === 'GET') {
+        sendJson(res, 200, {
+          ok: true,
+          styles: coordinator?.chatStyle?.listAvailableStyles() || [],
+        });
+        return;
+      }
+
+      // 2.25 账户余额查询（自动识别 DeepSeek 等厂家，60s 缓存）
+      if (pathname === '/api/monitor/balance' && method === 'GET') {
+        const llmCfg = configStore.getInternalConfig().llm;
+        const forceRefresh = urlObj.searchParams.get('refresh') === '1';
+        const balance = await fetchAccountBalance(
+          { baseUrl: llmCfg.baseUrl, provider: llmCfg.provider, model: llmCfg.model, apiKey: llmCfg.apiKey },
+          { forceRefresh },
+        );
+        sendJson(res, 200, { ok: true, balance });
+        return;
+      }
+
+      // 2.3 统一群目录（实时拉取 OneBot 等适配器群名 + 已配置分群覆盖 + 记忆库已出现群号）
+      if (pathname === '/api/groups/catalog' && method === 'GET') {
+        const map = new Map<string, {
+          channel: ChannelType;
+          conversationId: string;
+          groupId: string;
+          groupName: string;
+          label: string;
+          configured: boolean;
+          override?: any;
+        }>();
+        const ensure = (ch: ChannelType, gidRaw: string) => {
+          const gid = String(gidRaw || '').replace(/^group:/, '').trim();
+          const convId = gid.startsWith('group:') ? gid : `group:${gid}`;
+          const key = `${ch}:${gid}`;
+          let item = map.get(key);
+          if (!item) {
+            item = { channel: ch, conversationId: convId, groupId: gid, groupName: '', label: '', configured: false };
+            map.set(key, item);
+          }
+          return item;
+        };
+
+        const adapters = channelManager ? channelManager.getAdapters() : [];
+        await Promise.all(adapters.map(async (ad) => {
+          if (typeof ad.listGroups !== 'function') return;
+          try {
+            const list = await ad.listGroups();
+            for (const g of list || []) {
+              const entry = ensure(ad.channel, g.id);
+              if (g.name) entry.groupName = g.name;
+            }
+          } catch {
+            // ignore live catalog errors
+          }
+        }));
+
+        for (const ov of configStore.getPublicConfig().groupOverrides) {
+          const entry = ensure(ov.channel, ov.conversationId);
+          entry.configured = true;
+          entry.override = ov;
+          if (ov.label) entry.label = ov.label;
+          if (ov.groupName && !entry.groupName) entry.groupName = ov.groupName;
+        }
+
+        const groupMems = store.listMemories({ scopeKind: 'group', limit: 500 });
+        for (const m of groupMems) {
+          if (m.channel !== 'global') {
+            ensure(m.channel as ChannelType, m.scopeId);
+          }
+        }
+
+        const groups = Array.from(map.values()).sort((a, b) => {
+          if (a.channel !== b.channel) return a.channel.localeCompare(b.channel);
+          if (a.configured !== b.configured) return a.configured ? -1 : 1;
+          return a.groupId.localeCompare(b.groupId);
+        });
+        sendJson(res, 200, { ok: true, groups });
+        return;
       }
 
       // 2.4 自动群管控规则与黑名单接口（仅外部 IM 群聊生效）
@@ -453,15 +546,16 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
         return;
       }
 
-      // 4. 长期记忆管理（支持平台/作用域筛选、关键词搜索与分页）
+      // 4. 长期记忆管理（支持平台/作用域/群号筛选、关键词搜索与分页）
       if (pathname === '/api/memories' && method === 'GET') {
         const channel = urlObj.searchParams.get('channel') || undefined;
         const scopeKind = urlObj.searchParams.get('scopeKind') || undefined;
+        const scopeId = urlObj.searchParams.get('scopeId') || undefined;
         const query = urlObj.searchParams.get('q') || undefined;
         const limit = Math.max(1, Math.min(200, Number(urlObj.searchParams.get('limit') || 100)));
         const offset = Math.max(0, Number(urlObj.searchParams.get('offset') || 0));
-        const memories = store.listMemories({ channel, scopeKind, query, limit, offset });
-        const total = store.countMemories({ channel, scopeKind, query });
+        const memories = store.listMemories({ channel, scopeKind, scopeId, query, limit, offset });
+        const total = store.countMemories({ channel, scopeKind, scopeId, query });
         sendJson(res, 200, { ok: true, memories, total });
         return;
       }
@@ -528,7 +622,49 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
         return;
       }
 
-      // 6. 对话执行入口
+      // 5.8 控制台多会话管理（左侧分栏 + 自动命名）
+      if (pathname === '/api/chat/sessions' && method === 'GET') {
+        sendJson(res, 200, { ok: true, sessions: store.listChatSessions(80) });
+        return;
+      }
+      if (pathname === '/api/chat/sessions' && method === 'POST') {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const session = store.createChatSession({
+          title: body?.title ? String(body.title).trim().slice(0, 40) : '新对话',
+          origin: body?.origin ? String(body.origin) : 'local-webui',
+          channel: body?.channel ? String(body.channel) : 'local-webui',
+        });
+        sendJson(res, 200, { ok: true, session });
+        return;
+      }
+      const sessMsgMatch = /^\/api\/chat\/sessions\/([^/]+)\/messages$/.exec(pathname);
+      if (sessMsgMatch && method === 'GET') {
+        const sid = decodeURIComponent(sessMsgMatch[1]);
+        const session = store.getChatSession(sid);
+        if (!session) return sendJson(res, 404, { ok: false, error: '会话不存在' });
+        sendJson(res, 200, { ok: true, session, messages: store.listChatMessages(sid, 200) });
+        return;
+      }
+      const sessItemMatch = /^\/api\/chat\/sessions\/([^/]+)$/.exec(pathname);
+      if (sessItemMatch) {
+        const sid = decodeURIComponent(sessItemMatch[1]);
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const title = String(body?.title || '').trim();
+          if (!title) return sendJson(res, 400, { ok: false, error: '标题不能为空' });
+          const updated = store.updateChatSession(sid, { title, titleAuto: false });
+          if (!updated) return sendJson(res, 404, { ok: false, error: '会话不存在' });
+          sendJson(res, 200, { ok: true, session: updated });
+          return;
+        }
+        if (method === 'DELETE') {
+          const ok = store.deleteChatSession(sid);
+          sendJson(res, ok ? 200 : 404, { ok });
+          return;
+        }
+      }
+
+      // 6. 对话执行入口（传入 sessionId 时启用多会话落库与首轮自动简短命名）
       if (pathname === '/api/chat' && method === 'POST') {
         const body = await readJsonBody(req);
         const text = String(body?.text || '').trim();
@@ -551,25 +687,90 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
           rawChannel === 'dingtalk' || rawChannel === 'feishu' || rawChannel === 'qq-onebot' || rawChannel === 'local-webui'
             ? rawChannel
             : (origin === 'local-webui' ? 'local-webui' : 'dingtalk');
+        const sessionIdRaw = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+        let session = sessionIdRaw ? store.getChatSession(sessionIdRaw) : null;
+        if (sessionIdRaw && !session) {
+          session = store.createChatSession({ sessionId: sessionIdRaw, origin, channel });
+        }
+        let userPrompt = text;
+        if (session) {
+          const prevMsgs = store.listChatMessages(session.sessionId, 12);
+          if (prevMsgs.length > 0) {
+            const ctxLines = prevMsgs.slice(-10).map((m) => `${m.role === 'user' ? '用户' : '助手'}: ${m.text.slice(0, 300)}`);
+            userPrompt = `【本会话历史上下文】\n${ctxLines.join('\n')}\n\n【本轮用户输入】\n${text}`;
+          }
+          store.appendChatMessage({ sessionId: session.sessionId, role: 'user', text });
+          store.updateChatSession(session.sessionId, { origin, channel });
+        }
+
         const cfg = configStore.getInternalConfig().llm;
         const runtime = makeRuntime();
         const outcome = await runtime.startRun({
           origin,
           channel,
-          conversationId: String(body?.conversationId || `webui_${channel}_${origin}`),
+          conversationId: String(body?.conversationId || (session ? `webui_${session.sessionId}` : `webui_${channel}_${origin}`)),
           sender: {
             id: origin === 'group' ? 'group_member' : (origin === 'member-direct' ? 'member_direct' : 'owner_local'),
             displayName: origin === 'group' ? '群友(模拟)' : (origin === 'member-direct' ? '非主人私聊(模拟)' : '主人'),
             role: senderRole,
           },
           system: cfg.systemPrompt,
-          user: text,
+          user: userPrompt,
           approverId: 'owner_local',
         });
+
+        let sessionTitle: string | undefined;
+        if (session) {
+          if (outcome.replyText) {
+            store.appendChatMessage({
+              sessionId: session.sessionId,
+              role: 'assistant',
+              text: outcome.replyText,
+              runId: outcome.runId,
+            });
+          } else if (outcome.status === 'awaiting_approval') {
+            store.appendChatMessage({
+              sessionId: session.sessionId,
+              role: 'system',
+              text: `已挂起等待审批（${(outcome.tickets || []).length} 项）`,
+              runId: outcome.runId,
+            });
+          }
+          if (session.title === '新对话' && !session.titleAuto) {
+            let derived = text.replace(/\s+/g, ' ').replace(/[，。！？、；：,.!?;:"'`]+$/g, '').trim().slice(0, 14);
+            if (cfg.mode === 'live' && cfg.apiKey && !options.llmOverride) {
+              try {
+                const sumRes = await resolveLlm({
+                  system: '你是标题助手。请根据用户的第一句话总结一个简短中文对话标题，不超过12个字，不要标点和引号，直接输出标题本身。',
+                  user: `用户：${text.slice(0, 200)}\n助手：${String(outcome.replyText || '').slice(0, 200)}`,
+                  maxTokens: 32,
+                  temperature: 0.3,
+                  disableThinking: true,
+                  timeoutMs: 4500,
+                });
+                const cleaned = String(sumRes?.text || '').replace(/[\r\n"'`《》【】\[\]，。！？!?.]+/g, '').trim();
+                if (sumRes?.ok && cleaned && cleaned.length >= 2) {
+                  derived = cleaned.slice(0, 14);
+                }
+              } catch {
+                // fall back to truncated prompt
+              }
+            }
+            if (derived) {
+              const updatedSess = store.updateChatSession(session.sessionId, { title: derived, titleAuto: true });
+              sessionTitle = updatedSess?.title;
+            }
+          } else {
+            sessionTitle = session.title;
+          }
+        }
+
         logBuffer.info('chat', `[${channel}/${origin}] run=${outcome.runId} status=${outcome.status}`);
         sendJson(res, 200, {
           ok: true,
           ...outcome,
+          sessionId: session?.sessionId,
+          sessionTitle,
           steps: store.listSteps(outcome.runId),
         });
         return;

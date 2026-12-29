@@ -1,6 +1,6 @@
 {
   "name": "@pinobot/core",
-  "version": "0.1.0",
+  "version": "0.1.1-1",
   "description": "PinoBot 核心运行时：SQLite 存储、ChatProvider、安全护栏与支持 Suspend/Resume 的有界多步 AgentRuntime",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

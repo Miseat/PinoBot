@@ -15,4 +15,15 @@ export {
 export { PinoLogBuffer, type LogEntry, type LogLevel, type LogQueryOptions } from './log-buffer';
 export { createDemoLlmCaller } from './demo-llm';
 export { createWebUiServer, type WebUiServerOptions } from './api-router';
+export {
+  clearBalanceCache,
+  detectBalanceProvider,
+  detectBalanceTarget,
+  fetchAccountBalance,
+  type BalanceEntry,
+  type BalanceKind,
+  type BalanceQueryResult,
+  type BalanceTarget,
+  type QuotaInfo,
+} from './balance-client';
 export { renderWebUiHtml } from './ui-page';

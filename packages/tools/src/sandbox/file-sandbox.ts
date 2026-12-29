@@ -154,6 +154,15 @@ export class LocalFileSandbox {
     return grant;
   }
 
+  listGrants(origin?: ToolOrigin): WorkspaceGrant[] {
+    const grants = this.store.listGrants();
+    if (!origin || origin === 'local-webui') return grants;
+    if (origin === 'owner-direct') {
+      return grants.filter((g) => g.allowInOwnerDirect !== false);
+    }
+    return grants.filter((g) => g.allowReadInGroup === true);
+  }
+
   async resolveAndAuthorize(
     inputPath: string,
     mode: 'read' | 'write' | 'delete',
@@ -172,7 +181,15 @@ export class LocalFileSandbox {
       .sort((a, b) => b.realPath.length - a.realPath.length)[0];
 
     if (!matched) {
-      throw new Error(`安全策略拦截：路径不在任何已授权工作目录内（${inputPath}）`);
+      if (grants.length === 0) {
+        throw new Error(`安全策略拦截：路径不在任何已授权工作目录内（${inputPath}）；当前尚未配置任何授权目录，请提示主人在控制台「安全与目录授权」中添加。`);
+      }
+      const accessible = this.listGrants(origin);
+      if (accessible.length > 0) {
+        const listText = accessible.map((g) => `${g.label}(${g.realPath}, ${g.access})`).join('、');
+        throw new Error(`安全策略拦截：路径不在任何已授权工作目录内（${inputPath}）；当前可用授权目录：${listText}`);
+      }
+      throw new Error(`安全策略拦截：路径不在任何已授权工作目录内（${inputPath}）；当前会话来源暂无可访问的授权目录。`);
     }
 
     if (origin === 'group') {

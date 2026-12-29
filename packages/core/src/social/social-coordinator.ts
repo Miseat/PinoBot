@@ -23,6 +23,7 @@ import type {
   ToolOrigin,
 } from '../types';
 import { BurstCoordinator, type BurstConfig } from './burst-coordinator';
+import type { ChatStyleEngine } from './chat-style';
 import { createGroupModerationTools, type GroupModerationEngine } from './group-moderation';
 import type { MemePickerService } from './meme-picker';
 import { createMemoryTools, MemoryLearner } from './memory-matcher';
@@ -57,12 +58,16 @@ export interface SocialCoordinatorOptions {
   followupBurstWaitMs?: number;
   /** 群聊主动旁听冷却时长（默认 30000ms；设为 0 关闭） */
   proactiveCooldownMs?: number;
+  /** 跨群主动发言同群冷却时长（默认 10000ms；设为 0 关闭） */
+  crossGroupCooldownMs?: number;
   now?: () => number;
   setTimeoutFn?: (fn: () => void, ms: number) => any;
   clearTimeoutFn?: (handle: any) => void;
   ackHintText?: string;
   moderation?: GroupModerationEngine;
   memePicker?: MemePickerService;
+  chatStyle?: ChatStyleEngine;
+  randomFn?: () => number;
 }
 
 interface FollowupSession {
@@ -78,6 +83,28 @@ interface FollowupSession {
 const DEFAULT_QUESTION_TRIGGER_RE = /[?？]|怎么|为啥|为什么|推荐|帮忙|有人吗|怎么办|请问/;
 const APPROVE_CMD_RE = /^\/(?:approve|批准)\s+(tkt_[a-z0-9_]+)$/i;
 const REJECT_CMD_RE = /^\/(?:reject|拒绝)\s+(tkt_[a-z0-9_]+)$/i;
+
+function formatRunFailureFallback(error?: string): string {
+  const raw = String(error || '').trim();
+  if (raw === 'deadline-exceeded') {
+    return '刚才查超时了没跑完，要不你再试一次？';
+  }
+  if (raw === 'max-rounds-exceeded') {
+    return '刚才绕了好几步还没查出结果，我先停下来了，你可以说得更具体一点我再试。';
+  }
+  if (raw === 'duplicate-tool-call-loop') {
+    return '刚才调用工具卡住循环了，已自动中止，换个说法或检查下配置再试试？';
+  }
+  const sanitized = raw
+    .replace(/\s+/g, ' ')
+    .replace(/\b(sk-[a-zA-Z0-9_-]{8,}|Bearer\s+[^\s]+)\b/gi, '***')
+    .slice(0, 60)
+    .trim();
+  if (sanitized) {
+    return `刚才处理时接口开了个小差（${sanitized}），没能查完，你可以再发一次试试。`;
+  }
+  return '刚才处理时出了点状况没能查完，你可以再发一次试试。';
+}
 
 export class SocialCoordinator {
   private readonly store: PinoSqliteStore;
@@ -97,11 +124,19 @@ export class SocialCoordinator {
   private readonly followupMaxIntervening: number;
   private readonly followupBurstWaitMs: number;
   private readonly proactiveCooldownMs: number;
+  private readonly crossGroupCooldownMs: number;
+  private proactiveMessageThreshold?: number;
+  private proactiveReplyProbability?: number;
+  private proactivePseudoRandom?: boolean;
+  private proactivePseudoRandomStep?: number;
+  private proactiveMinIntervalMs?: number;
+  private readonly randomFn: () => number;
   private readonly now: () => number;
   private ackHintText: string;
   private groupOverrides: GroupOverrideConfig[] = [];
   readonly moderation?: GroupModerationEngine;
   readonly memePicker?: MemePickerService;
+  readonly chatStyle?: ChatStyleEngine;
 
   readonly topicCache = new EphemeralTopicCache();
   readonly burst: BurstCoordinator<{ msg: CanonicalMessage; lockedUserId?: string; lockedUserName?: string; topicName?: string }>;
@@ -112,7 +147,11 @@ export class SocialCoordinator {
   private readonly followups = new Map<string, FollowupSession>();
   private readonly botSentMessageIds = new Map<string, string[]>();
   private readonly lastProactiveAt = new Map<string, number>();
+  private readonly proactiveMsgCount = new Map<string, number>();
+  private readonly proactiveMissCount = new Map<string, number>();
+  private readonly lastCrossGroupSendAt = new Map<string, number>();
   private readonly ackedRuns = new Set<string>();
+  private readonly crossGroupTools: AgentTool[];
 
   constructor(options: SocialCoordinatorOptions) {
     this.store = options.store;
@@ -135,10 +174,13 @@ export class SocialCoordinator {
     this.followupMaxIntervening = Math.max(1, Math.floor(options.followupMaxIntervening ?? 3));
     this.followupBurstWaitMs = Math.max(0, Math.floor(options.followupBurstWaitMs ?? 2000));
     this.proactiveCooldownMs = Math.max(0, Math.floor(options.proactiveCooldownMs ?? 30_000));
+    this.crossGroupCooldownMs = Math.max(0, Math.floor(options.crossGroupCooldownMs ?? 10_000));
+    this.randomFn = options.randomFn || (() => Math.random());
     this.now = options.now || (() => Date.now());
     this.ackHintText = options.ackHintText || '稍等，我翻下资料核对一眼~';
     this.moderation = options.moderation;
     this.memePicker = options.memePicker;
+    this.chatStyle = options.chatStyle;
     this.burst = new BurstCoordinator({
       now: this.now,
       setTimeoutFn: options.setTimeoutFn,
@@ -148,6 +190,345 @@ export class SocialCoordinator {
     for (const adapter of options.adapters || []) {
       this.registerAdapter(adapter);
     }
+    this.crossGroupTools = this.createCrossGroupTools();
+    for (const tool of this.crossGroupTools) {
+      this.runtime.registerTool(tool);
+    }
+  }
+
+  private resolveTargetExternalChannel(originChannel: ChannelType): ChannelType | null {
+    if (originChannel !== 'local-webui' && this.adapters.has(originChannel)) {
+      return originChannel;
+    }
+    for (const ch of this.adapters.keys()) {
+      if (ch !== 'local-webui') return ch;
+    }
+    return null;
+  }
+
+  private async collectKnownGroups(channel: ChannelType): Promise<Array<{
+    groupId: string;
+    conversationId: string;
+    groupName: string;
+    remark: string;
+    enabled: boolean;
+    recentCount: number;
+  }>> {
+    const map = new Map<string, {
+      groupId: string;
+      conversationId: string;
+      groupName: string;
+      remark: string;
+      enabled: boolean;
+      recentCount: number;
+    }>();
+    const ensure = (rawId: string) => {
+      const groupId = String(rawId || '').replace(/^group:/, '').trim();
+      if (!groupId) return null;
+      let item = map.get(groupId);
+      if (!item) {
+        item = {
+          groupId,
+          conversationId: `group:${groupId}`,
+          groupName: '',
+          remark: '',
+          enabled: true,
+          recentCount: 0,
+        };
+        map.set(groupId, item);
+      }
+      return item;
+    };
+
+    const adapter = this.adapters.get(channel);
+    if (adapter && typeof adapter.listGroups === 'function') {
+      try {
+        const liveGroups = await adapter.listGroups();
+        for (const g of liveGroups || []) {
+          const item = ensure(g.id);
+          if (item && g.name) item.groupName = String(g.name).trim();
+        }
+      } catch {
+        // 忽略适配器实时拉群失败，回退配置与历史缓存
+      }
+    }
+
+    for (const ov of this.groupOverrides) {
+      if (ov.channel !== channel && !String(ov.conversationId || '').startsWith('group:')) continue;
+      if (ov.channel !== channel) continue;
+      const item = ensure(ov.conversationId);
+      if (!item) continue;
+      if (ov.groupName) item.groupName = String(ov.groupName).trim();
+      if (ov.label) item.remark = String(ov.label).trim();
+      if (ov.enabled === false) item.enabled = false;
+    }
+
+    const prefix = `${channel}:group:`;
+    for (const [key, list] of this.histories.entries()) {
+      if (!key.startsWith(prefix)) continue;
+      const item = ensure(key.slice(prefix.length));
+      if (item) item.recentCount = list.length;
+    }
+
+    return [...map.values()];
+  }
+
+  private async resolveTargetGroup(channel: ChannelType, rawTarget: string): Promise<
+    | { ok: true; group: { groupId: string; conversationId: string; groupName: string; remark: string; enabled: boolean; recentCount: number } }
+    | { ok: false; error: string; candidates?: Array<{ groupId: string; groupName: string; remark: string }> }
+  > {
+    const clean = String(rawTarget || '').replace(/^group:/, '').trim();
+    if (!clean) {
+      return { ok: false, error: '未指定目标群（请提供群号、群名或备注名）' };
+    }
+    const groups = await this.collectKnownGroups(channel);
+    const byId = groups.find((g) => g.groupId === clean);
+    if (byId) return { ok: true, group: byId };
+
+    const low = clean.toLowerCase();
+    const exactName = groups.filter(
+      (g) => (g.remark && g.remark.toLowerCase() === low) || (g.groupName && g.groupName.toLowerCase() === low),
+    );
+    if (exactName.length === 1) return { ok: true, group: exactName[0] };
+    if (exactName.length > 1) {
+      return {
+        ok: false,
+        error: `目标群「${clean}」匹配到多个群，请直接指定群号`,
+        candidates: exactName.map((g) => ({ groupId: g.groupId, groupName: g.groupName, remark: g.remark })),
+      };
+    }
+
+    const partial = groups.filter(
+      (g) => (g.remark && g.remark.toLowerCase().includes(low)) || (g.groupName && g.groupName.toLowerCase().includes(low)),
+    );
+    if (partial.length === 1) return { ok: true, group: partial[0] };
+    if (partial.length > 1) {
+      return {
+        ok: false,
+        error: `目标群「${clean}」存在多个相似匹配，请直接指定群号`,
+        candidates: partial.map((g) => ({ groupId: g.groupId, groupName: g.groupName, remark: g.remark })),
+      };
+    }
+
+    if (/^\d{5,}$/.test(clean)) {
+      const ov = this.findGroupOverride(channel, `group:${clean}`);
+      return {
+        ok: true,
+        group: {
+          groupId: clean,
+          conversationId: `group:${clean}`,
+          groupName: ov?.groupName || '',
+          remark: ov?.label || '',
+          enabled: ov?.enabled !== false,
+          recentCount: (this.histories.get(`${channel}:group:${clean}`) || []).length,
+        },
+      };
+    }
+
+    return {
+      ok: false,
+      error: `未找到名为「${clean}」的群，可先调用 list_known_groups 查看可用群列表`,
+      candidates: groups.slice(0, 10).map((g) => ({ groupId: g.groupId, groupName: g.groupName, remark: g.remark })),
+    };
+  }
+
+  private createCrossGroupTools(): AgentTool[] {
+    const listKnownGroups: AgentTool<Record<string, never>> = {
+      name: 'list_known_groups',
+      description: '列出机器人当前通道已加入或已配置的群聊（群号、群名、备注、启用状态），便于主人指定目标群。',
+      riskLevel: 'L0_READ',
+      allowedRoles: ['owner'],
+      allowInGroup: true,
+      parameters: { type: 'object', properties: {} },
+      execute: async (_args, ctx) => {
+        if (ctx.senderRole !== 'owner') {
+          return JSON.stringify({ ok: false, error: '仅主人号可查看跨群列表' });
+        }
+        const targetChannel = this.resolveTargetExternalChannel(ctx.channel);
+        if (!targetChannel) {
+          return JSON.stringify({ ok: false, error: '当前没有可用的外部 IM 通道' });
+        }
+        const groups = await this.collectKnownGroups(targetChannel);
+        return JSON.stringify({ ok: true, channel: targetChannel, count: groups.length, groups });
+      },
+    };
+
+    const peekGroupContext: AgentTool<{ target_group: string }> = {
+      name: 'peek_group_context',
+      description: '只读查看目标群最近的聊天片段与该群长期记忆（常聊话题/梗），用于自然贴合目标群氛围发起话题。',
+      riskLevel: 'L0_READ',
+      allowedRoles: ['owner'],
+      allowInGroup: true,
+      parameters: {
+        type: 'object',
+        properties: {
+          target_group: { type: 'string', description: '目标群号、群名或备注名' },
+        },
+        required: ['target_group'],
+      },
+      execute: async (args, ctx) => {
+        if (ctx.senderRole !== 'owner') {
+          return JSON.stringify({ ok: false, error: '仅主人号可查看其他群上下文' });
+        }
+        const targetChannel = this.resolveTargetExternalChannel(ctx.channel);
+        if (!targetChannel) {
+          return JSON.stringify({ ok: false, error: '当前没有可用的外部 IM 通道' });
+        }
+        const resolved = await this.resolveTargetGroup(targetChannel, args?.target_group);
+        if (!resolved.ok) return JSON.stringify(resolved);
+        const g = resolved.group;
+        const recentMessages = this.getHistory(targetChannel, g.conversationId).slice(-8).map((r) => ({
+          sender: r.self ? 'PinoBot' : r.name,
+          text: truncateText(r.text, 120),
+          at: r.at,
+        }));
+        const memories = this.store.listMemories({
+          channel: targetChannel,
+          scopeKind: 'group',
+          scopeId: g.groupId,
+          limit: 6,
+        }).map((m) => ({ category: m.category, content: m.content }));
+        return JSON.stringify({
+          ok: true,
+          channel: targetChannel,
+          groupId: g.groupId,
+          groupName: g.groupName,
+          remark: g.remark,
+          enabled: g.enabled,
+          recentMessages,
+          memories,
+        });
+      },
+    };
+
+    const sendToGroup: AgentTool<{ target_group: string; messages?: string[]; message?: string }> = {
+      name: 'send_to_group',
+      description: '受主人指令向指定目标群主动发送 1~2 条自然消息或发起新话题（自动校验停用群/白名单并套用目标群风格）。',
+      riskLevel: 'L1_WRITE_REVERSIBLE',
+      allowedRoles: ['owner'],
+      allowInGroup: true,
+      parameters: {
+        type: 'object',
+        properties: {
+          target_group: { type: 'string', description: '目标群号、群名或备注名' },
+          messages: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '要发送到目标群的 1~2 条自然简短消息',
+          },
+          message: {
+            type: 'string',
+            description: '可选：单条消息文本（与 messages 二选一）',
+          },
+        },
+        required: ['target_group'],
+      },
+      describeAction: (args) => {
+        const preview = Array.isArray(args?.messages) && args.messages.length > 0
+          ? args.messages.join(' / ')
+          : String(args?.message || '');
+        return {
+          title: `跨群发言：${String(args?.target_group || '')}`,
+          summary: preview.slice(0, 160),
+        };
+      },
+      execute: async (args, ctx) => {
+        if (ctx.senderRole !== 'owner') {
+          return JSON.stringify({ ok: false, error: '仅主人号可执行跨群发言' });
+        }
+        const targetChannel = this.resolveTargetExternalChannel(ctx.channel);
+        if (!targetChannel) {
+          return JSON.stringify({ ok: false, error: '当前没有可用的外部 IM 通道' });
+        }
+        const adapter = this.adapters.get(targetChannel);
+        if (!adapter) {
+          return JSON.stringify({ ok: false, error: `未找到通道适配器：${targetChannel}` });
+        }
+        const resolved = await this.resolveTargetGroup(targetChannel, args?.target_group);
+        if (!resolved.ok) return JSON.stringify(resolved);
+        const g = resolved.group;
+        const groupOverride = this.findGroupOverride(targetChannel, g.conversationId);
+        if (!g.enabled || groupOverride?.enabled === false) {
+          return JSON.stringify({ ok: false, error: `目标群 ${g.groupId} 已停用，已拒绝跨群发言` });
+        }
+        if (typeof adapter.isGroupAllowed === 'function' && !adapter.isGroupAllowed(g.groupId)) {
+          return JSON.stringify({ ok: false, error: `目标群 ${g.groupId} 不在该通道的群白名单内，已拒绝跨群发言` });
+        }
+
+        const targetConvKey = `${targetChannel}:${g.conversationId}`;
+        const lastAt = this.lastCrossGroupSendAt.get(targetConvKey) || 0;
+        if (this.crossGroupCooldownMs > 0 && lastAt > 0 && (this.now() - lastAt) < this.crossGroupCooldownMs) {
+          const waitSec = Math.ceil((this.crossGroupCooldownMs - (this.now() - lastAt)) / 1000);
+          return JSON.stringify({ ok: false, error: `跨群发言冷却中，请在 ${waitSec} 秒后再试` });
+        }
+
+        const rawList = Array.isArray(args?.messages) && args.messages.length > 0
+          ? args.messages
+          : (args?.message ? [args.message] : []);
+        const styleCtx = this.chatStyle?.resolveForMessage({
+          channel: targetChannel,
+          conversationId: g.conversationId,
+          conversationKind: 'group',
+          groupOverride,
+        });
+        const cleanList: string[] = [];
+        for (const rawItem of rawList) {
+          let txt = String(rawItem || '').trim();
+          if (!txt || isPassReply(txt)) continue;
+          if (styleCtx?.active) {
+            const filtered = styleCtx.postProcess(txt);
+            if (!filtered || isPassReply(filtered)) continue;
+            txt = filtered;
+          }
+          cleanList.push(txt);
+          if (cleanList.length >= 2) break;
+        }
+        if (cleanList.length === 0) {
+          return JSON.stringify({ ok: false, error: '待发送消息内容为空' });
+        }
+
+        const sentMessages: string[] = [];
+        for (let i = 0; i < cleanList.length; i += 1) {
+          if (sentMessages.length > 0 && this.multiMessageDelayMs > 0) {
+            await this.sleepFn(this.multiMessageDelayMs);
+          }
+          const sendRes = await adapter.sendMessage({
+            channel: targetChannel,
+            conversationId: g.conversationId,
+            text: cleanList[i],
+            noQuote: true,
+          });
+          if (!sendRes?.ok) {
+            if (sentMessages.length === 0) {
+              return JSON.stringify({ ok: false, error: sendRes?.error || '跨群消息发送失败' });
+            }
+            break;
+          }
+          sentMessages.push(cleanList[i]);
+          this.recordBotMessageId(targetConvKey, sendRes.messageId);
+          this.pushHistory(targetConvKey, {
+            id: sendRes.messageId || `xgrp-${this.now()}-${i}`,
+            userId: 'pinobot',
+            name: 'PinoBot',
+            text: cleanList[i],
+            at: this.now(),
+            self: true,
+          });
+        }
+
+        this.lastCrossGroupSendAt.set(targetConvKey, this.now());
+        return JSON.stringify({
+          ok: true,
+          channel: targetChannel,
+          targetGroupId: g.groupId,
+          targetGroupName: g.remark || g.groupName || g.groupId,
+          sentCount: sentMessages.length,
+          sentMessages,
+        });
+      },
+    };
+
+    return [listKnownGroups, peekGroupContext, sendToGroup];
   }
 
   registerAdapter(adapter: ChannelAdapter): void {
@@ -182,6 +563,21 @@ export class SocialCoordinator {
       nextBurst.lockMaxDurationMs = Math.max(1000, Math.floor(Number(policy.lockMaxDurationMs)));
     }
     this.burstConfig = nextBurst;
+    if (policy.proactiveMessageThreshold !== undefined && Number.isFinite(Number(policy.proactiveMessageThreshold))) {
+      this.proactiveMessageThreshold = Math.max(0, Math.floor(Number(policy.proactiveMessageThreshold)));
+    }
+    if (policy.proactiveReplyProbability !== undefined && Number.isFinite(Number(policy.proactiveReplyProbability))) {
+      this.proactiveReplyProbability = Math.max(0, Math.min(1, Number(policy.proactiveReplyProbability)));
+    }
+    if (typeof policy.proactivePseudoRandom === 'boolean') {
+      this.proactivePseudoRandom = policy.proactivePseudoRandom;
+    }
+    if (policy.proactivePseudoRandomStep !== undefined && Number.isFinite(Number(policy.proactivePseudoRandomStep))) {
+      this.proactivePseudoRandomStep = Math.max(0, Math.min(1, Number(policy.proactivePseudoRandomStep)));
+    }
+    if (policy.proactiveMinIntervalSeconds !== undefined && Number.isFinite(Number(policy.proactiveMinIntervalSeconds))) {
+      this.proactiveMinIntervalMs = Math.max(0, Math.floor(Number(policy.proactiveMinIntervalSeconds) * 1000));
+    }
   }
 
   setGroupOverrides(overrides: GroupOverrideConfig[]): void {
@@ -277,12 +673,25 @@ export class SocialCoordinator {
     const adapter = this.adapters.get(channel);
     if (!adapter) return;
     this.ackedRuns.add(runId);
-    await adapter.sendMessage({
+    const ackText = hint || this.ackHintText;
+    const sendRes = await adapter.sendMessage({
       channel,
       conversationId,
-      text: hint || this.ackHintText,
+      text: ackText,
       noQuote: true,
     });
+    if (sendRes?.ok) {
+      const convKey = `${channel}:${conversationId}`;
+      this.recordBotMessageId(convKey, sendRes.messageId);
+      this.pushHistory(convKey, {
+        id: sendRes.messageId || `ack-${this.now()}`,
+        userId: 'pinobot',
+        name: 'PinoBot',
+        text: ackText,
+        at: this.now(),
+        self: true,
+      });
+    }
   }
 
   /**
@@ -498,53 +907,93 @@ export class SocialCoordinator {
       return null;
     }
 
-    // 群聊主动接话：进入前置多句攒批（受群级冷却保护）
-    if (effectiveProactive && this.shouldProactivelyRespond(record, history)) {
+    // 群聊主动接话：支持分群冷却 + 消息阈值/概率/伪随机步进，兼容原有问句触发逻辑
+    if (effectiveProactive) {
+      const effCooldownMs = groupOverride?.proactiveMinIntervalSeconds !== undefined
+        ? Math.max(0, Math.floor(groupOverride.proactiveMinIntervalSeconds * 1000))
+        : (this.proactiveMinIntervalMs !== undefined ? this.proactiveMinIntervalMs : this.proactiveCooldownMs);
       const lastPro = this.lastProactiveAt.get(convKey) || 0;
-      if (this.proactiveCooldownMs > 0 && lastPro > 0 && (this.now() - lastPro) < this.proactiveCooldownMs) {
-        return null;
+      const inCooldown = effCooldownMs > 0 && lastPro > 0 && (this.now() - lastPro) < effCooldownMs;
+
+      const effThreshold = groupOverride?.proactiveMessageThreshold !== undefined
+        ? Math.max(0, Math.floor(groupOverride.proactiveMessageThreshold))
+        : this.proactiveMessageThreshold;
+      let shouldStartBurst = false;
+
+      if (!inCooldown) {
+        if (effThreshold !== undefined && effThreshold > 0) {
+          // 已配置消息阈值时严格遵守「计数阈值 + 概率/伪随机步进」，不再被问号绕过抢答
+          const nextCount = (this.proactiveMsgCount.get(convKey) || 0) + 1;
+          if (nextCount >= effThreshold) {
+            this.proactiveMsgCount.set(convKey, 0);
+            const baseProb = groupOverride?.proactiveReplyProbability !== undefined
+              ? Math.max(0, Math.min(1, groupOverride.proactiveReplyProbability))
+              : (this.proactiveReplyProbability !== undefined ? this.proactiveReplyProbability : 0.5);
+            const pseudo = groupOverride?.proactivePseudoRandom !== undefined
+              ? groupOverride.proactivePseudoRandom
+              : Boolean(this.proactivePseudoRandom);
+            const step = groupOverride?.proactivePseudoRandomStep !== undefined
+              ? Math.max(0, Math.min(1, groupOverride.proactivePseudoRandomStep))
+              : (this.proactivePseudoRandomStep ?? 0.01);
+            const misses = this.proactiveMissCount.get(convKey) || 0;
+            const effProb = Math.min(1, baseProb + (pseudo ? misses * step : 0));
+            if (this.randomFn() < effProb) {
+              this.proactiveMissCount.set(convKey, 0);
+              shouldStartBurst = true;
+            } else {
+              this.proactiveMissCount.set(convKey, misses + 1);
+            }
+          } else {
+            this.proactiveMsgCount.set(convKey, nextCount);
+          }
+        } else if (this.shouldProactivelyRespond(record, history)) {
+          shouldStartBurst = true;
+        }
       }
-      const target = selectBurstTarget({
-        records: history,
-        triggerRecord: record,
-        topicId: recordTopicId,
-        topicName: topicRes.slotName || '杂聊',
-        tagTopicOf: (r) => this.topicCache.matchSlot(convKey, r, this.now())?.id || 'misc',
-        now: this.now(),
-      });
-      this.burst.start(
-        {
-          conversationKey: convKey,
-          context: {
-            msg,
+
+      if (shouldStartBurst) {
+        const target = selectBurstTarget({
+          records: history,
+          triggerRecord: record,
+          topicId: recordTopicId,
+          topicName: topicRes.slotName || '杂聊',
+          tagTopicOf: (r) => this.topicCache.matchSlot(convKey, r, this.now())?.id || 'misc',
+          now: this.now(),
+        });
+        this.burst.start(
+          {
+            conversationKey: convKey,
+            context: {
+              msg,
+              lockedUserId: target.lockedUserId,
+              lockedUserName: target.lockedUserName,
+              topicName: target.topicName,
+            },
+            record,
+            traceId: `burst_${this.now()}`,
             lockedUserId: target.lockedUserId,
             lockedUserName: target.lockedUserName,
+            topicId: target.topicId,
             topicName: target.topicName,
+            anchorTexts: target.anchorTexts,
           },
-          record,
-          traceId: `burst_${this.now()}`,
-          lockedUserId: target.lockedUserId,
-          lockedUserName: target.lockedUserName,
-          topicId: target.topicId,
-          topicName: target.topicName,
-          anchorTexts: target.anchorTexts,
-        },
-        this.burstConfig,
-        (payload) => {
-          const latestHistory = this.getHistory(msg.channel, msg.conversationId);
-          void this.dispatchRun({
-            msg: payload.context.msg,
-            record: payload.record,
-            history: latestHistory,
-            lockedUserId: payload.lockedUserId || undefined,
-            lockedUserName: payload.lockedUserName || undefined,
-            topicName: payload.topicName,
-            matchedMemories,
-            personaOverride: groupOverride?.personaOverride,
-            triggerMode: 'proactive',
-          });
-        },
-      );
+          this.burstConfig,
+          (payload) => {
+            const latestHistory = this.getHistory(msg.channel, msg.conversationId);
+            void this.dispatchRun({
+              msg: payload.context.msg,
+              record: payload.record,
+              history: latestHistory,
+              lockedUserId: payload.lockedUserId || undefined,
+              lockedUserName: payload.lockedUserName || undefined,
+              topicName: payload.topicName,
+              matchedMemories,
+              personaOverride: groupOverride?.personaOverride,
+              triggerMode: 'proactive',
+            });
+          },
+        );
+      }
     }
 
     return null;
@@ -599,10 +1048,19 @@ export class SocialCoordinator {
           : (msg.sender.role === 'owner' ? 'owner-direct' : 'member-direct'));
 
     const adapter = this.adapters.get(msg.channel);
+    const groupOverride = msg.conversationKind === 'group'
+      ? this.findGroupOverride(msg.channel, msg.conversationId)
+      : undefined;
+    const styleCtx = this.chatStyle?.resolveForMessage({
+      channel: msg.channel,
+      conversationId: msg.conversationId,
+      conversationKind: msg.conversationKind,
+      groupOverride,
+    });
     const activePersona = (input.personaOverride && input.personaOverride.trim())
       ? input.personaOverride.trim()
       : this.personaPrompt;
-    const systemPrompt = PromptAssembler.buildStaticSystemPrompt(activePersona);
+    const systemPrompt = PromptAssembler.buildStaticSystemPrompt(activePersona, styleCtx?.staticStyleBlock);
     const assembled = PromptAssembler.assembleUserPrompt({
       nowMs: this.now(),
       conversationKind: msg.conversationKind,
@@ -614,6 +1072,7 @@ export class SocialCoordinator {
       current: record,
       triggerMode,
       followupTopic: input.followupTopic,
+      dynamicStyleBlock: styleCtx?.dynamicStyleBlock,
     });
 
     let sentViaTerminalTool = false;
@@ -632,16 +1091,21 @@ export class SocialCoordinator {
         mention: msg.mentionsBot,
       });
       for (let i = 0; i < chunk.messages.length; i += 1) {
-        if (i > 0 && this.multiMessageDelayMs > 0) {
+        let text = chunk.messages[i];
+        if (styleCtx?.active) {
+          const filtered = styleCtx.postProcess(text);
+          if (!filtered || isPassReply(filtered)) continue;
+          text = filtered;
+        }
+        if (actuallySent && this.multiMessageDelayMs > 0) {
           await this.sleepFn(this.multiMessageDelayMs);
         }
-        const text = chunk.messages[i];
         const sendRes = await adapter.sendMessage({
           channel: msg.channel,
           conversationId: msg.conversationId,
           text,
-          quoteMessageId: i === 0 && quote.shouldQuote ? quote.quoteId : undefined,
-          noQuote: i > 0 || !quote.shouldQuote,
+          quoteMessageId: !actuallySent && quote.shouldQuote ? quote.quoteId : undefined,
+          noQuote: actuallySent || !quote.shouldQuote,
         });
         if (sendRes?.ok) {
           actuallySent = true;
@@ -674,9 +1138,12 @@ export class SocialCoordinator {
           knownAdminIds: this.knownAdmins.get(convKey),
         })
       : [];
-    const candidateTools = [...this.getTools(), ...memoryTools, ...modTools, sendTool];
+    const crossTools = msg.sender.role === 'owner' ? this.crossGroupTools : [];
+    const candidateTools = [...this.getTools(), ...memoryTools, ...modTools, ...crossTools, sendTool];
+    const recentTexts = history.slice(-4, -1).map((r) => r.text).filter(Boolean);
     const selectedTools = PromptAssembler.selectToolsByIntent({
       text: record.text,
+      recentTexts,
       origin,
       senderRole: msg.sender.role,
       channel: msg.channel,
@@ -691,82 +1158,133 @@ export class SocialCoordinator {
       system: systemPrompt,
       user: assembled.userText,
       tools: selectedTools,
-      maxRounds: origin === 'group' || origin === 'member-direct' ? 3 : 8,
-      deadlineMs: origin === 'group' || origin === 'member-direct' ? 20_000 : 120_000,
+      maxRounds: origin === 'group' || origin === 'member-direct' ? 5 : 8,
+      deadlineMs: origin === 'group' || origin === 'member-direct' ? 30_000 : 120_000,
     });
 
-    // 挂起待审批：自动向对应 IM 通道发送互动审批卡片
-    if (outcome.status === 'awaiting_approval' && outcome.tickets?.length && adapter) {
-      for (const ticket of outcome.tickets) {
-        const cardRes = await adapter.sendApprovalCard(msg.conversationId, {
-          ticketId: ticket.ticketId,
-          title: ticket.title,
-          summary: ticket.summary,
-          diffPreview: ticket.diffPreview,
-          riskLevel: ticket.riskLevel,
-          expiresAt: ticket.expiresAt,
-        });
-        if (cardRes.ok && cardRes.channelMessageId) {
-          this.store.setTicketChannelMessageId(ticket.ticketId, cardRes.channelMessageId);
+    const wasAcked = this.ackedRuns.has(outcome.runId);
+    try {
+      // 挂起待审批：自动向对应 IM 通道发送互动审批卡片
+      if (outcome.status === 'awaiting_approval' && outcome.tickets?.length && adapter) {
+        for (const ticket of outcome.tickets) {
+          const cardRes = await adapter.sendApprovalCard(msg.conversationId, {
+            ticketId: ticket.ticketId,
+            title: ticket.title,
+            summary: ticket.summary,
+            diffPreview: ticket.diffPreview,
+            riskLevel: ticket.riskLevel,
+            expiresAt: ticket.expiresAt,
+          });
+          if (cardRes.ok && cardRes.channelMessageId) {
+            this.store.setTicketChannelMessageId(ticket.ticketId, cardRes.channelMessageId);
+          }
         }
+        return outcome;
       }
-      return outcome;
-    }
 
-    // 常规文本回复（未走终结型 send_message 工具时由协调器统一解析引用并发送；识别 <pass/> 静默退订）
-    if (!sentViaTerminalTool && outcome.replyText && !isPassReply(outcome.replyText) && adapter) {
-      const parsed = parseReplyTarget(outcome.replyText);
-      if (!isPassReply(parsed.text)) {
-        const resolved = resolveReplyTarget(assembled.indexMap, record, parsed.index);
-        const quote = decideQuoteTarget({
-          mode: this.quoteMode,
-          replyText: parsed.text,
-          records: history,
-          current: record,
-          explicitRecord: resolved.explicit && resolved.valid ? resolved.record : null,
-          lockedUserId: input.lockedUserId,
-          mention: msg.mentionsBot,
-        });
-        const sendRes = await adapter.sendMessage({
-          channel: msg.channel,
-          conversationId: msg.conversationId,
-          text: parsed.text,
-          quoteMessageId: quote.shouldQuote ? quote.quoteId : undefined,
-          noQuote: !quote.shouldQuote,
-        });
-        if (sendRes?.ok) {
-          actuallySent = true;
-          this.recordBotMessageId(convKey, sendRes.messageId);
-        }
-        this.pushHistory(convKey, {
-          id: sendRes?.messageId || `self-${this.now()}`,
-          userId: 'pinobot',
-          name: 'PinoBot',
-          text: parsed.text,
-          at: this.now(),
-          self: true,
-        });
-
-        // 外部 IM 回复后按策略补发表情包（硬排除 local-webui）
-        if (this.memePicker && msg.channel !== 'local-webui' && adapter.capabilities.supportsImageSend) {
-          const gOv = msg.conversationKind === 'group' ? this.findGroupOverride(msg.channel, msg.conversationId) : undefined;
-          const pickedMeme = this.memePicker.pickForReply({
+      // 常规文本回复（未走终结型 send_message 工具时由协调器统一解析引用并发送；识别 <pass/> 静默退订）
+      if (!sentViaTerminalTool && outcome.replyText && !isPassReply(outcome.replyText) && adapter) {
+        const parsed = parseReplyTarget(outcome.replyText);
+        const finalText = styleCtx?.active ? styleCtx.postProcess(parsed.text) : parsed.text;
+        if (finalText && !isPassReply(finalText)) {
+          const resolved = resolveReplyTarget(assembled.indexMap, record, parsed.index);
+          const quote = decideQuoteTarget({
+            mode: this.quoteMode,
+            replyText: finalText,
+            records: history,
+            current: record,
+            explicitRecord: resolved.explicit && resolved.valid ? resolved.record : null,
+            lockedUserId: input.lockedUserId,
+            mention: msg.mentionsBot,
+          });
+          const sendRes = await adapter.sendMessage({
             channel: msg.channel,
             conversationId: msg.conversationId,
-            replyText: parsed.text,
-            memeEnabledOverride: gOv?.memeEnabled,
+            text: finalText,
+            quoteMessageId: quote.shouldQuote ? quote.quoteId : undefined,
+            noQuote: !quote.shouldQuote,
           });
-          if (pickedMeme) {
-            await adapter.sendMessage({
+          if (sendRes?.ok) {
+            actuallySent = true;
+            this.recordBotMessageId(convKey, sendRes.messageId);
+          }
+          this.pushHistory(convKey, {
+            id: sendRes?.messageId || `self-${this.now()}`,
+            userId: 'pinobot',
+            name: 'PinoBot',
+            text: finalText,
+            at: this.now(),
+            self: true,
+          });
+
+          // 外部 IM 回复后按策略补发表情包（硬排除 local-webui）
+          if (this.memePicker && msg.channel !== 'local-webui' && adapter.capabilities.supportsImageSend) {
+            const gOv = msg.conversationKind === 'group' ? this.findGroupOverride(msg.channel, msg.conversationId) : undefined;
+            const pickedMeme = this.memePicker.pickForReply({
               channel: msg.channel,
               conversationId: msg.conversationId,
-              text: '',
-              noQuote: true,
-              images: [{ localPath: pickedMeme.filePath, mimeType: pickedMeme.mimeType }],
+              replyText: finalText,
+              memeEnabledOverride: gOv?.memeEnabled,
             });
+            if (pickedMeme) {
+              await adapter.sendMessage({
+                channel: msg.channel,
+                conversationId: msg.conversationId,
+                text: '',
+                noQuote: true,
+                images: [{ localPath: pickedMeme.filePath, mimeType: pickedMeme.mimeType }],
+              });
+            }
           }
         }
       }
+
+      // 长任务/显式触发失败或已发回执却无正文收口兜底（绝不发完「稍等」就失联）
+      if (!actuallySent && adapter) {
+        let fallbackText = '';
+        if (outcome.status === 'failed' && (wasAcked || triggerMode === 'direct' || triggerMode === 'mention')) {
+          fallbackText = formatRunFailureFallback(outcome.error);
+        } else if (
+          outcome.status !== 'failed'
+          && outcome.status !== 'awaiting_approval'
+          && wasAcked
+          && !sentViaTerminalTool
+          && (!outcome.replyText || isPassReply(outcome.replyText))
+        ) {
+          fallbackText = '刚才核对完了，不过没查到有效结果。';
+        }
+        if (fallbackText) {
+          const quote = decideQuoteTarget({
+            mode: this.quoteMode,
+            replyText: fallbackText,
+            records: history,
+            current: record,
+            lockedUserId: input.lockedUserId,
+            mention: msg.mentionsBot,
+          });
+          const sendRes = await adapter.sendMessage({
+            channel: msg.channel,
+            conversationId: msg.conversationId,
+            text: fallbackText,
+            quoteMessageId: quote.shouldQuote ? quote.quoteId : undefined,
+            noQuote: !quote.shouldQuote,
+          });
+          if (sendRes?.ok) {
+            actuallySent = true;
+            this.recordBotMessageId(convKey, sendRes.messageId);
+          }
+          this.pushHistory(convKey, {
+            id: sendRes?.messageId || `fallback-${this.now()}`,
+            userId: 'pinobot',
+            name: 'PinoBot',
+            text: fallbackText,
+            at: this.now(),
+            self: true,
+          });
+        }
+      }
+    } finally {
+      this.ackedRuns.delete(outcome.runId);
     }
 
     // 维护智能追问跟随状态机与主动旁听冷却
@@ -821,5 +1339,8 @@ export class SocialCoordinator {
     this.followups.clear();
     this.botSentMessageIds.clear();
     this.lastProactiveAt.clear();
+    this.proactiveMsgCount.clear();
+    this.proactiveMissCount.clear();
+    this.lastCrossGroupSendAt.clear();
   }
 }

@@ -9,12 +9,67 @@ export interface GroupOverrideConfig {
   channel: ChannelType;
   conversationId: string;
   label?: string;
+  groupName?: string;
   enabled: boolean;
   proactiveInGroup?: boolean;
+  proactiveMessageThreshold?: number;
+  proactiveReplyProbability?: number;
+  proactivePseudoRandom?: boolean;
+  proactivePseudoRandomStep?: number;
+  proactiveMinIntervalSeconds?: number;
+  cooldownNotice?: boolean;
+  enableRepeater?: boolean;
+  memoryAutoLearn?: boolean;
+  enablePrimaryStyle?: boolean;
+  disableStyleAll?: boolean;
+  primaryStyleOverride?: string;
+  extraStylesOverride?: ChatStyleExtraEntry[];
   readOnly?: boolean;
   personaOverride?: string;
   moderation?: Partial<GroupModerationPolicy>;
   memeEnabled?: boolean;
+}
+
+export interface ChatStyleExtraEntry {
+  style: string;
+  probability: number;
+  maxChars?: number;
+  maxLines?: number;
+}
+
+export interface ChatStyleGlossaryEntry {
+  term: string;
+  meaning: string;
+}
+
+export interface ChatStyleReplacementEntry {
+  from: string;
+  to: string;
+}
+
+export interface ChatStyleGroupOverride {
+  channel?: ChannelType;
+  conversationId: string;
+  enabled?: boolean;
+  disableAll?: boolean;
+  enablePrimaryStyle?: boolean;
+  primaryStyle?: string;
+  extraStyles?: ChatStyleExtraEntry[];
+}
+
+export interface ChatStyleConfig {
+  enabled: boolean;
+  skillDir: string;
+  primaryStyle: string;
+  extraStyles: ChatStyleExtraEntry[];
+  maxChars: number;
+  maxLines: number;
+  glossary: ChatStyleGlossaryEntry[];
+  bannedPatterns: string[];
+  replacements: ChatStyleReplacementEntry[];
+  stripMarkdown: boolean;
+  stripTrailingPeriod: boolean;
+  groupOverrides: ChatStyleGroupOverride[];
 }
 
 export interface ModerationWordRule {
@@ -48,6 +103,15 @@ export interface GroupModerationPolicy {
   autoKick: boolean;
   kickThreshold: number;
   windowMinutes: number;
+  dryRun?: boolean;
+  blockCardMessage?: boolean;
+  blockForwardMessage?: boolean;
+  strongKeywords?: string[];
+  whitelistKeywords?: string[];
+  whitelistUserIds?: string[];
+  enableJoinRequestReview?: boolean;
+  aiModerationEnabled?: boolean;
+  aiModerationAllowKickPropose?: boolean;
 }
 
 export interface MemePolicyConfig {
@@ -83,6 +147,11 @@ export interface SocialPolicyConfig {
   burstMaxMessages: number;
   lockMaxDurationMs: number;
   ackHintText: string;
+  proactiveMessageThreshold?: number;
+  proactiveReplyProbability?: number;
+  proactivePseudoRandom?: boolean;
+  proactivePseudoRandomStep?: number;
+  proactiveMinIntervalSeconds?: number;
 }
 
 export interface MonitorQueryOptions {
@@ -130,6 +199,36 @@ export interface MonitorConversationStat {
   avgLatencyMs: number;
 }
 
+export interface MonitorHourlyBucket {
+  hour: string;
+  totalRuns: number;
+  completedRuns: number;
+  failedRuns: number;
+  tokensIn: number;
+  tokensOut: number;
+  cacheTokens: number;
+  estimatedCostCny: number;
+}
+
+export interface ChatSessionRecord {
+  sessionId: string;
+  title: string;
+  origin: string;
+  channel: string;
+  titleAuto: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ChatSessionMessage {
+  id: number;
+  sessionId: string;
+  role: 'user' | 'assistant' | 'system';
+  text: string;
+  runId?: string;
+  createdAt: number;
+}
+
 export interface MonitorSummary {
   totalRuns: number;
   completedRuns: number;
@@ -147,6 +246,7 @@ export interface MonitorSummary {
   latencyP95Ms: number;
   latencyP99Ms: number;
   daily: MonitorDailyBucket[];
+  hourly?: MonitorHourlyBucket[];
   byChannel: MonitorChannelStat[];
   byConversation: MonitorConversationStat[];
   recentRuns: Array<{
@@ -268,6 +368,8 @@ export interface ChannelAdapter {
   deleteMessage?(conversationId: string, messageId: string): Promise<{ ok: boolean; error?: string }>;
   muteMember?(conversationId: string, userId: string, durationSec: number): Promise<{ ok: boolean; error?: string }>;
   kickMember?(conversationId: string, userId: string): Promise<{ ok: boolean; error?: string }>;
+  listGroups?(): Promise<Array<{ id: string; name: string }>>;
+  isGroupAllowed?(groupId: string): boolean;
   sendApprovalCard(
     conversationId: string,
     payload: ApprovalCardPayload,

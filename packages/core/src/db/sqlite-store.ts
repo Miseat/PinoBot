@@ -13,6 +13,8 @@ import type {
   AgentStepRecord,
   ApprovalTicket,
   ApprovalTicketStatus,
+  ChatSessionMessage,
+  ChatSessionRecord,
   FileSnapshot,
   MemoryChannel,
   MemoryRecord,
@@ -22,6 +24,7 @@ import type {
   MonitorChannelStat,
   MonitorConversationStat,
   MonitorDailyBucket,
+  MonitorHourlyBucket,
   MonitorQueryOptions,
   MonitorSummary,
   PluginInstallSource,
@@ -227,6 +230,27 @@ CREATE TABLE IF NOT EXISTS moderation_blacklist (
   created_at      INTEGER NOT NULL,
   UNIQUE(channel, scope_id, user_id)
 );
+
+CREATE TABLE IF NOT EXISTS chat_sessions (
+  session_id      TEXT PRIMARY KEY,
+  title           TEXT NOT NULL,
+  origin          TEXT NOT NULL DEFAULT 'local-webui',
+  channel         TEXT NOT NULL DEFAULT 'local-webui',
+  title_auto      INTEGER NOT NULL DEFAULT 0,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id      TEXT NOT NULL,
+  role            TEXT NOT NULL,
+  text            TEXT NOT NULL,
+  run_id          TEXT,
+  created_at      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id);
 
 CREATE INDEX IF NOT EXISTS idx_agent_steps_run_id ON agent_steps(run_id);
 CREATE INDEX IF NOT EXISTS idx_approval_tickets_run_id ON approval_tickets(run_id);
@@ -832,12 +856,32 @@ export class PinoSqliteStore {
       return Math.round(sorted[idx]);
     };
 
-    const formatLocalDate = (ms: number): string => {
+    const tz = process.env.PINOBOT_TZ || process.env.TZ || 'Asia/Shanghai';
+    const formatLocalParts = (ms: number): { date: string; hour: string } => {
+      try {
+        const parts = new Intl.DateTimeFormat('en-CA', {
+          timeZone: tz,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          hour12: false,
+        }).formatToParts(new Date(ms));
+        const map: Record<string, string> = {};
+        for (const p of parts) map[p.type] = p.value;
+        if (map.year && map.month && map.day && map.hour) {
+          const hh = map.hour === '24' ? '00' : map.hour;
+          return { date: `${map.year}-${map.month}-${map.day}`, hour: `${hh}:00` };
+        }
+      } catch {
+        // fallback below
+      }
       const d = new Date(ms);
       const y = d.getFullYear();
       const m = String(d.getMonth() + 1).padStart(2, '0');
       const day = String(d.getDate()).padStart(2, '0');
-      return `${y}-${m}-${day}`;
+      const hh = String(d.getHours()).padStart(2, '0');
+      return { date: `${y}-${m}-${day}`, hour: `${hh}:00` };
     };
 
     const isFailed = (status: string): boolean =>
@@ -852,6 +896,20 @@ export class PinoSqliteStore {
     const latencies: number[] = [];
 
     const dailyMap = new Map<string, MonitorDailyBucket>();
+    const hourlyMap = new Map<string, MonitorHourlyBucket>();
+    for (let h = 0; h < 24; h += 1) {
+      const hKey = `${String(h).padStart(2, '0')}:00`;
+      hourlyMap.set(hKey, {
+        hour: hKey,
+        totalRuns: 0,
+        completedRuns: 0,
+        failedRuns: 0,
+        tokensIn: 0,
+        tokensOut: 0,
+        cacheTokens: 0,
+        estimatedCostCny: 0,
+      });
+    }
     const channelMap = new Map<string, MonitorChannelStat>();
     const convMap = new Map<string, { stat: MonitorConversationStat; latSum: number; latCnt: number }>();
 
@@ -879,7 +937,8 @@ export class PinoSqliteStore {
 
       if (durationMs > 0) latencies.push(durationMs);
 
-      const dateKey = formatLocalDate(startedAt);
+      const { date: dateKey, hour: hourKey } = formatLocalParts(startedAt);
+      const rowCost = calcCost(tIn, tOut, tCache);
       let dBucket = dailyMap.get(dateKey);
       if (!dBucket) {
         dBucket = {
@@ -900,7 +959,18 @@ export class PinoSqliteStore {
       dBucket.tokensIn += tIn;
       dBucket.tokensOut += tOut;
       dBucket.cacheTokens += tCache;
-      dBucket.estimatedCostCny += calcCost(tIn, tOut, tCache);
+      dBucket.estimatedCostCny += rowCost;
+
+      const hBucket = hourlyMap.get(hourKey);
+      if (hBucket) {
+        hBucket.totalRuns += 1;
+        if (status === 'completed') hBucket.completedRuns += 1;
+        else if (failed) hBucket.failedRuns += 1;
+        hBucket.tokensIn += tIn;
+        hBucket.tokensOut += tOut;
+        hBucket.cacheTokens += tCache;
+        hBucket.estimatedCostCny += rowCost;
+      }
 
       let cStat = channelMap.get(ch);
       if (!cStat) {
@@ -990,9 +1060,40 @@ export class PinoSqliteStore {
       }))
       .sort((a, b) => b.totalRuns - a.totalRuns);
 
+    // 补齐区间内 0 调用连续日期，防止趋势图只剩孤点
+    if (options?.startMs != null && Number.isFinite(options.startMs)) {
+      const rangeStart = Math.floor(options.startMs);
+      const rangeEnd = options.endMs != null && Number.isFinite(options.endMs)
+        ? Math.floor(options.endMs)
+        : Date.now();
+      const spanDays = Math.floor((rangeEnd - rangeStart) / 86_400_000);
+      if (spanDays >= 0 && spanDays <= 90) {
+        for (let cursor = rangeStart; cursor <= rangeEnd + 3_600_000; cursor += 86_400_000) {
+          const dk = formatLocalParts(Math.min(cursor, rangeEnd)).date;
+          if (!dailyMap.has(dk)) {
+            dailyMap.set(dk, {
+              date: dk,
+              totalRuns: 0,
+              completedRuns: 0,
+              failedRuns: 0,
+              tokensIn: 0,
+              tokensOut: 0,
+              cacheTokens: 0,
+              estimatedCostCny: 0,
+            });
+          }
+          if (cursor > rangeEnd) break;
+        }
+      }
+    }
+
     const daily = Array.from(dailyMap.values())
       .sort((a, b) => a.date.localeCompare(b.date))
       .map((d) => ({ ...d, estimatedCostCny: Number(d.estimatedCostCny.toFixed(6)) }));
+
+    const hourly = Array.from(hourlyMap.values())
+      .sort((a, b) => a.hour.localeCompare(b.hour))
+      .map((h) => ({ ...h, estimatedCostCny: Number(h.estimatedCostCny.toFixed(6)) }));
 
     const settledRuns = completedRuns + failedRuns;
     return {
@@ -1012,6 +1113,7 @@ export class PinoSqliteStore {
       latencyP95Ms: percentile(latencies, 95),
       latencyP99Ms: percentile(latencies, 99),
       daily,
+      hourly,
       byChannel,
       byConversation,
       recentRuns,
@@ -1342,5 +1444,118 @@ export class PinoSqliteStore {
   deleteBlacklist(id: number): boolean {
     const res = this.db.prepare(`DELETE FROM moderation_blacklist WHERE id = ?`).run(id);
     return res.changes > 0;
+  }
+
+  // ==================== Chat Sessions (控制台多会话分栏) ====================
+
+  createChatSession(input?: {
+    sessionId?: string;
+    title?: string;
+    origin?: string;
+    channel?: string;
+    now?: number;
+  }): ChatSessionRecord {
+    const now = input?.now ?? Date.now();
+    const sessionId = (input?.sessionId && input.sessionId.trim())
+      || `cs_${now.toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+    const title = (input?.title && input.title.trim()) || '新对话';
+    const origin = (input?.origin && input.origin.trim()) || 'local-webui';
+    const channel = (input?.channel && input.channel.trim()) || 'local-webui';
+    this.db.prepare(`
+      INSERT INTO chat_sessions (session_id, title, origin, channel, title_auto, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 0, ?, ?)
+    `).run(sessionId, title, origin, channel, now, now);
+    return { sessionId, title, origin, channel, titleAuto: false, createdAt: now, updatedAt: now };
+  }
+
+  listChatSessions(limit = 50): ChatSessionRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM chat_sessions ORDER BY updated_at DESC LIMIT ?`)
+      .all(Math.max(1, limit));
+    return rows.map((r: any) => ({
+      sessionId: String(r.session_id),
+      title: String(r.title),
+      origin: String(r.origin),
+      channel: String(r.channel),
+      titleAuto: Number(r.title_auto) === 1,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    }));
+  }
+
+  getChatSession(sessionId: string): ChatSessionRecord | null {
+    const r: any = this.db.prepare(`SELECT * FROM chat_sessions WHERE session_id = ?`).get(sessionId);
+    if (!r) return null;
+    return {
+      sessionId: String(r.session_id),
+      title: String(r.title),
+      origin: String(r.origin),
+      channel: String(r.channel),
+      titleAuto: Number(r.title_auto) === 1,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  updateChatSession(
+    sessionId: string,
+    patch: { title?: string; titleAuto?: boolean; origin?: string; channel?: string; updatedAt?: number },
+  ): ChatSessionRecord | null {
+    const cur = this.getChatSession(sessionId);
+    if (!cur) return null;
+    const title = patch.title !== undefined ? (String(patch.title).trim().slice(0, 40) || cur.title) : cur.title;
+    const titleAuto = patch.titleAuto !== undefined ? (patch.titleAuto ? 1 : 0) : (cur.titleAuto ? 1 : 0);
+    const origin = patch.origin ?? cur.origin;
+    const channel = patch.channel ?? cur.channel;
+    const updatedAt = patch.updatedAt ?? Date.now();
+    this.db.prepare(`
+      UPDATE chat_sessions
+      SET title = ?, title_auto = ?, origin = ?, channel = ?, updated_at = ?
+      WHERE session_id = ?
+    `).run(title, titleAuto, origin, channel, updatedAt, sessionId);
+    return { sessionId, title, origin, channel, titleAuto: titleAuto === 1, createdAt: cur.createdAt, updatedAt };
+  }
+
+  deleteChatSession(sessionId: string): boolean {
+    this.db.prepare(`DELETE FROM chat_messages WHERE session_id = ?`).run(sessionId);
+    const res = this.db.prepare(`DELETE FROM chat_sessions WHERE session_id = ?`).run(sessionId);
+    return res.changes > 0;
+  }
+
+  appendChatMessage(input: {
+    sessionId: string;
+    role: 'user' | 'assistant' | 'system';
+    text: string;
+    runId?: string;
+    now?: number;
+  }): ChatSessionMessage {
+    const now = input.now ?? Date.now();
+    const res = this.db.prepare(`
+      INSERT INTO chat_messages (session_id, role, text, run_id, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(input.sessionId, input.role, String(input.text || ''), input.runId ?? null, now);
+    this.db.prepare(`UPDATE chat_sessions SET updated_at = ? WHERE session_id = ?`).run(now, input.sessionId);
+    return {
+      id: Number(res.lastInsertRowid),
+      sessionId: input.sessionId,
+      role: input.role,
+      text: String(input.text || ''),
+      runId: input.runId,
+      createdAt: now,
+    };
+  }
+
+  listChatMessages(sessionId: string, limit = 100): ChatSessionMessage[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id ASC LIMIT ?`)
+      .all(sessionId, Math.max(1, limit));
+    return rows.map((r: any) => ({
+      id: Number(r.id),
+      sessionId: String(r.session_id),
+      role: String(r.role) as ChatSessionMessage['role'],
+      text: String(r.text),
+      runId: r.run_id ? String(r.run_id) : undefined,
+      createdAt: Number(r.created_at),
+    }));
   }
 }

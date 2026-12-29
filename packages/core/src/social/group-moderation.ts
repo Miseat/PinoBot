@@ -21,16 +21,40 @@ export const DEFAULT_MODERATION_POLICY: GroupModerationPolicy = {
   autoKick: false,
   kickThreshold: 6,
   windowMinutes: 1440,
+  dryRun: false,
+  blockCardMessage: false,
+  blockForwardMessage: false,
+  strongKeywords: [],
+  whitelistKeywords: [],
+  whitelistUserIds: [],
+  enableJoinRequestReview: false,
+  aiModerationEnabled: false,
+  aiModerationAllowKickPropose: false,
 };
 
 export interface ModerationDecision {
   triggered: boolean;
-  reason?: 'blacklist' | 'word_rule';
+  reason?: 'blacklist' | 'word_rule' | 'strong_keyword' | 'card_message' | 'forward_message';
   score?: number;
   matchedKeywords?: string[];
   violationCount?: number;
   actionsTaken: string[];
   noticeText?: string;
+}
+
+const CARD_MSG_RE = /\[CQ:(?:json|xml)|当前QQ版本不支持此应用/i;
+const FORWARD_MSG_RE = /\[(?:合并转发|forward)\]/i;
+
+function parseScoredKeyword(entry: string, fallbackScore: number): { word: string; score: number } | null {
+  const s = String(entry || '').trim();
+  if (!s) return null;
+  const idx = s.lastIndexOf('|');
+  if (idx > 0) {
+    const word = s.slice(0, idx).trim();
+    const score = Number(s.slice(idx + 1).trim());
+    if (word) return { word, score: Number.isFinite(score) && score > 0 ? score : fallbackScore };
+  }
+  return { word: s, score: fallbackScore };
 }
 
 export class GroupModerationEngine {
@@ -79,6 +103,12 @@ export class GroupModerationEngine {
       return { triggered: false, actionsTaken: [] };
     }
 
+    // 白名单用户直接豁免
+    const wlUsers = Array.isArray(policy.whitelistUserIds) ? policy.whitelistUserIds : [];
+    if (wlUsers.includes(msg.sender.id)) {
+      return { triggered: false, actionsTaken: [] };
+    }
+
     const pureGroupId = String(msg.conversationId || '').replace(/^group:/, '').trim();
     const blEntries = this.store.listBlacklist({
       channel: msg.channel,
@@ -88,31 +118,54 @@ export class GroupModerationEngine {
     });
     const isBlacklisted = blEntries.some((b) => b.userId === msg.sender.id);
 
-    let matchedReason: 'blacklist' | 'word_rule' | undefined;
+    const textRaw = String(msg.text || '');
+    const textLower = textRaw.toLowerCase();
+    const wlKeywords = Array.isArray(policy.whitelistKeywords)
+      ? policy.whitelistKeywords.map((k) => String(k || '').trim().toLowerCase()).filter(Boolean)
+      : [];
+    const hitWhitelistKeyword = wlKeywords.some((kw) => textLower.includes(kw));
+
+    let matchedReason: ModerationDecision['reason'];
     let totalScore = 0;
     const matchedKeywords: string[] = [];
 
     if (isBlacklisted) {
       matchedReason = 'blacklist';
       totalScore = Math.max(policy.scoreThreshold, 100);
-    } else {
-      const rules = this.store.listModerationRules({
-        channel: msg.channel,
-        scopeId: pureGroupId,
-        includeGlobal: true,
-        activeOnly: true,
-      });
-      const textLower = String(msg.text || '').toLowerCase();
-      if (textLower && rules.length > 0) {
-        for (const r of rules) {
-          const kw = r.keyword.toLowerCase();
-          if (kw && textLower.includes(kw)) {
-            totalScore += r.score;
-            matchedKeywords.push(r.keyword);
-          }
+    } else if (policy.blockCardMessage && (msg.attachments.some((a) => a.kind === 'card') || CARD_MSG_RE.test(textRaw))) {
+      matchedReason = 'card_message';
+      totalScore = policy.scoreThreshold;
+    } else if (policy.blockForwardMessage && (msg.attachments.some((a) => String((a.meta as any)?.type || '') === 'forward') || FORWARD_MSG_RE.test(textRaw))) {
+      matchedReason = 'forward_message';
+      totalScore = policy.scoreThreshold;
+    } else if (!hitWhitelistKeyword) {
+      const strongList = Array.isArray(policy.strongKeywords) ? policy.strongKeywords : [];
+      for (const entry of strongList) {
+        const parsed = parseScoredKeyword(entry, Math.max(policy.scoreThreshold, 100));
+        if (parsed && textLower.includes(parsed.word.toLowerCase())) {
+          matchedReason = 'strong_keyword';
+          totalScore = Math.max(policy.scoreThreshold, parsed.score);
+          matchedKeywords.push(parsed.word);
         }
-        if (totalScore >= policy.scoreThreshold) {
-          matchedReason = 'word_rule';
+      }
+      if (!matchedReason) {
+        const rules = this.store.listModerationRules({
+          channel: msg.channel,
+          scopeId: pureGroupId,
+          includeGlobal: true,
+          activeOnly: true,
+        });
+        if (textLower && rules.length > 0) {
+          for (const r of rules) {
+            const kw = r.keyword.toLowerCase();
+            if (kw && textLower.includes(kw)) {
+              totalScore += r.score;
+              matchedKeywords.push(r.keyword);
+            }
+          }
+          if (totalScore >= policy.scoreThreshold) {
+            matchedReason = 'word_rule';
+          }
         }
       }
     }
@@ -133,29 +186,38 @@ export class GroupModerationEngine {
     const actionsTaken: string[] = [];
     const canModerate = Boolean(adapter?.capabilities?.supportsModeration);
 
-    if (policy.autoDelete && canModerate && adapter?.deleteMessage) {
-      const del = await adapter.deleteMessage(msg.conversationId, msg.messageId);
-      actionsTaken.push(del.ok ? 'deleted' : `delete_failed:${del.error || 'unknown'}`);
-    }
+    if (policy.dryRun) {
+      actionsTaken.push('dry_run');
+    } else {
+      if (policy.autoDelete && canModerate && adapter?.deleteMessage) {
+        const del = await adapter.deleteMessage(msg.conversationId, msg.messageId);
+        actionsTaken.push(del.ok ? 'deleted' : `delete_failed:${del.error || 'unknown'}`);
+      }
 
-    if (policy.autoKick && violationCount >= policy.kickThreshold && canModerate && adapter?.kickMember) {
-      const kick = await adapter.kickMember(msg.conversationId, msg.sender.id);
-      actionsTaken.push(kick.ok ? 'kicked' : `kick_failed:${kick.error || 'unknown'}`);
-    } else if (policy.autoMute && violationCount >= policy.muteThreshold && canModerate && adapter?.muteMember) {
-      const durationSec = Math.max(60, Math.floor(policy.muteMinutes * 60));
-      const mute = await adapter.muteMember(msg.conversationId, msg.sender.id, durationSec);
-      actionsTaken.push(mute.ok ? `muted_${policy.muteMinutes}m` : `mute_failed:${mute.error || 'unknown'}`);
+      if (policy.autoKick && violationCount >= policy.kickThreshold && canModerate && adapter?.kickMember) {
+        const kick = await adapter.kickMember(msg.conversationId, msg.sender.id);
+        actionsTaken.push(kick.ok ? 'kicked' : `kick_failed:${kick.error || 'unknown'}`);
+      } else if (policy.autoMute && violationCount >= policy.muteThreshold && canModerate && adapter?.muteMember) {
+        const durationSec = Math.max(60, Math.floor(policy.muteMinutes * 60));
+        const mute = await adapter.muteMember(msg.conversationId, msg.sender.id, durationSec);
+        actionsTaken.push(mute.ok ? `muted_${policy.muteMinutes}m` : `mute_failed:${mute.error || 'unknown'}`);
+      }
     }
 
     if (actionsTaken.length === 0) {
       actionsTaken.push('recorded_only');
     }
 
-    const detail = matchedReason === 'blacklist'
-      ? '命中黑名单'
-      : `触发违禁规则（累计分 ${totalScore}/${policy.scoreThreshold}）`;
+    const detailMap: Record<NonNullable<ModerationDecision['reason']>, string> = {
+      blacklist: '命中黑名单',
+      strong_keyword: `命中强关键词（${matchedKeywords.join(', ')}）`,
+      card_message: '触发禁卡片消息策略',
+      forward_message: '触发禁合并转发策略',
+      word_rule: `触发违禁规则（累计分 ${totalScore}/${policy.scoreThreshold}）`,
+    };
+    const detail = detailMap[matchedReason];
     const noticeText = policy.sendNotice
-      ? `@${msg.sender.displayName} 消息${detail}（近窗口第 ${violationCount} 次），已按群规处理。`
+      ? `@${msg.sender.displayName} 消息${detail}（近窗口第 ${violationCount} 次）${policy.dryRun ? '（演练模式，未实际执行）' : '，已按群规处理。'}`
       : undefined;
 
     if (noticeText && adapter) {

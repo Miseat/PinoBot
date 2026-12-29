@@ -6,6 +6,32 @@ import type { AgentTool, TrashRestoreConflictStrategy } from '@pinobot/core';
 import type { LocalFileSandbox } from './file-sandbox';
 
 export function createFileSandboxTools(sandbox: LocalFileSandbox): AgentTool[] {
+  const listWorkspaceGrants: AgentTool<Record<string, never>> = {
+    name: 'list_workspace_grants',
+    description: '列出当前会话可访问的已授权服务器/本地工作目录列表（不确定目录路径时应先调用此工具）。',
+    riskLevel: 'L0_READ',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+    async execute(_args, ctx) {
+      const grants = sandbox.listGrants(ctx.origin);
+      return JSON.stringify({
+        ok: true,
+        count: grants.length,
+        grants: grants.map((g) => ({
+          id: g.id,
+          label: g.label,
+          path: g.realPath,
+          access: g.access,
+        })),
+        hint: grants.length === 0
+          ? '当前尚未配置任何已授权工作目录，请告知主人在控制台「安全与目录授权」中添加。'
+          : '请仅在以上已授权目录路径内调用 list_dir / search_files / read_file。',
+      });
+    },
+  };
+
   const listDir: AgentTool<{ path: string; max_depth?: number }> = {
     name: 'list_dir',
     description: '列出已授权目录内的文件和子目录（自动隐藏内部快照与回收站目录）。',
@@ -235,6 +261,7 @@ export function createFileSandboxTools(sandbox: LocalFileSandbox): AgentTool[] {
   };
 
   return [
+    listWorkspaceGrants,
     listDir,
     searchFiles,
     readFile,
