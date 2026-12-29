@@ -7,9 +7,10 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "build": "pnpm --filter @pinobot/core build && pnpm --filter @pinobot/tools build",
-    "clean": "node -e \"const fs=require('node:fs');for(const p of ['packages/core/dist','packages/tools/dist'])fs.rmSync(p,{recursive:true,force:true})\"",
-    "test": "node --no-warnings --test \"packages/core/test/*.test.mjs\" \"packages/tools/test/*.test.mjs\""
+    "build": "pnpm --filter @pinobot/core build && pnpm --filter @pinobot/tools build && pnpm --filter @pinobot/webui build && pnpm --filter @pinobot/server build",
+    "start": "pnpm --filter @pinobot/server start",
+    "clean": "node -e \"const fs=require('node:fs');for(const p of ['packages/core/dist','packages/tools/dist','packages/webui/dist','apps/server/dist'])fs.rmSync(p,{recursive:true,force:true})\"",
+    "test": "node --no-warnings --test \"packages/core/test/*.test.mjs\" \"packages/tools/test/*.test.mjs\" \"packages/webui/test/*.test.mjs\""
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

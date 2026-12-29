@@ -15,6 +15,18 @@ importers:
         specifier: ^5.6.3
         version: 5.9.3
 
+  apps/server:
+    dependencies:
+      '@pinobot/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@pinobot/tools':
+        specifier: workspace:*
+        version: link:../../packages/tools
+      '@pinobot/webui':
+        specifier: workspace:*
+        version: link:../../packages/webui
+
   packages/core: {}
 
   packages/tools:
@@ -22,6 +34,15 @@ importers:
       '@pinobot/core':
         specifier: workspace:*
         version: link:../core
+
+  packages/webui:
+    dependencies:
+      '@pinobot/core':
+        specifier: workspace:*
+        version: link:../core
+      '@pinobot/tools':
+        specifier: workspace:*
+        version: link:../tools
 
 packages:
 
