@@ -35,6 +35,15 @@ importers:
 
   packages/core: {}
 
+  packages/plugin-host:
+    dependencies:
+      '@pinobot/core':
+        specifier: workspace:*
+        version: link:../core
+      '@pinobot/tools':
+        specifier: workspace:*
+        version: link:../tools
+
   packages/tools:
     dependencies:
       '@pinobot/core':

@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-29T00:00:00.000Z",
+  "plugins": [
+    {
+      "id": "dice-roller",
+      "name": "掷骰子与抽签",
+      "version": "1.0.0",
+      "description": "提供公平掷骰子（d6/d20/自定义面数）与随机抽签工具，适合群聊破冰与聚餐决策。",
+      "author": "PinoBot Official",
+      "permissions": [
+        "tools.register",
+        "commands.register"
+      ],
+      "downloadUrl": "./dice-roller.zip",
+      "sha256": "3f6812d29e6643823216580fe9a20f5451b7574614644c7ff699ba1d05fec883"
+    },
+    {
+      "id": "standup-note",
+      "name": "每日站会纪要模板",
+      "version": "1.0.0",
+      "description": "一键生成结构化每日站会纪要（昨日完成 / 今日计划 / 风险阻塞），支持写入长期记忆。",
+      "author": "PinoBot Official",
+      "permissions": [
+        "tools.register",
+        "commands.register",
+        "memory.write"
+      ],
+      "downloadUrl": "./standup-note.zip",
+      "sha256": "469b83b6d9d71340b9ace6f5f6707405c84c57d6bb32af89ceaa404f891f37ca"
+    }
+  ]
+}
