@@ -1,0 +1,323 @@
+/**
+ * PinoBot 核心契约与平台无关类型定义（对齐架构设计与接口契约 v0.2.0）。
+ */
+
+export type ChannelType = 'dingtalk' | 'feishu' | 'local-webui';
+export type ConversationKind = 'direct' | 'group';
+
+export interface CanonicalAttachment {
+  kind: 'image' | 'sticker' | 'file' | 'audio' | 'video' | 'card';
+  id?: string;
+  name?: string;
+  url?: string;
+  mimeType?: string;
+  isSticker?: boolean;
+  sizeBytes?: number;
+  meta?: Record<string, unknown>;
+}
+
+export interface CanonicalSender {
+  id: string;
+  displayName: string;
+  role: 'owner' | 'admin' | 'member';
+  isBot?: boolean;
+}
+
+export interface CanonicalMessage {
+  channel: ChannelType;
+  conversationId: string;
+  conversationKind: ConversationKind;
+  messageId: string;
+  sender: CanonicalSender;
+  text: string;
+  attachments: CanonicalAttachment[];
+  mentionsBot: boolean;
+  mentionedUserIds: string[];
+  quote?: {
+    messageId: string;
+    senderId?: string;
+    text?: string;
+  };
+  timestamp: number;
+  raw?: unknown;
+}
+
+export interface CardActionEvent {
+  channel: ChannelType;
+  ticketId: string;
+  decision: 'approved' | 'rejected';
+  actorId: string;
+  conversationId: string;
+  channelMessageId?: string;
+  timestamp: number;
+}
+
+export type CanonicalEvent =
+  | { type: 'message'; message: CanonicalMessage }
+  | { type: 'card_action'; action: CardActionEvent }
+  | { type: 'lifecycle'; channel: ChannelType; status: 'connected' | 'disconnected' | 'error'; detail?: string };
+
+export interface ReplyDeliveryRequest {
+  channel: ChannelType;
+  conversationId: string;
+  text: string;
+  mentionUserIds?: string[];
+  quoteMessageId?: string;
+  noQuote?: boolean;
+  files?: Array<{ name: string; localPath: string; mimeType?: string }>;
+}
+
+export interface ReplyDeliveryResult {
+  ok: boolean;
+  messageId?: string;
+  usedFallbackApi?: boolean;
+  error?: string;
+}
+
+export type ToolRiskLevel =
+  | 'L0_READ'
+  | 'L1_WRITE_REVERSIBLE'
+  | 'L2_WRITE_APPROVAL'
+  | 'L3_RESTRICTED';
+
+export type ToolOrigin = 'local-webui' | 'owner-direct' | 'group' | 'scheduler' | 'builder';
+
+export interface ToolExecutionContext {
+  runId: string;
+  origin: ToolOrigin;
+  channel: ChannelType;
+  conversationId: string;
+  senderId: string;
+  senderRole: CanonicalSender['role'];
+  taintedByUntrustedInput: boolean;
+  signal: AbortSignal;
+  traceId: string;
+}
+
+export interface ToolActionDescription {
+  title: string;
+  summary: string;
+  diffPreview?: string;
+  /** 若提供，则在生成审批单时计算并持久化 SHA-256，恢复时执行乐观锁校验 */
+  targetPathForLock?: string;
+}
+
+export interface AgentTool<TArgs = Record<string, any>> {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  riskLevel: ToolRiskLevel;
+  timeoutMs?: number;
+  terminal?: boolean;
+  /** 若为 true，执行后将本轮 Run 标记为 tainted，后续 L1 写操作自动提级为 L2 审批 */
+  untrustedSource?: boolean;
+  requiresApproval?(args: TArgs, ctx: ToolExecutionContext): boolean;
+  describeAction?(args: TArgs, ctx: ToolExecutionContext): ToolActionDescription;
+  execute(args: TArgs, ctx: ToolExecutionContext): Promise<string>;
+}
+
+export interface ToolSchema {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | null;
+  images?: string[];
+  tool_calls?: Array<{
+    id: string;
+    type: 'function';
+    function: { name: string; arguments: string };
+  }>;
+  tool_call_id?: string;
+  name?: string;
+}
+
+export interface TokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cacheTokens: number;
+  reasoningTokens?: number;
+}
+
+export interface ChatRequest {
+  system: string;
+  user: string;
+  messages?: ChatMessage[];
+  tools?: ToolSchema[];
+  toolChoice?: 'auto' | 'none' | 'required';
+  images?: string[];
+  temperature?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
+  model?: string;
+  disableThinking?: boolean;
+}
+
+export interface ChatResult {
+  ok: boolean;
+  text?: string;
+  toolCalls?: ToolCall[];
+  error?: string;
+  status?: number;
+  finishReason?: string;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    total_tokens?: number;
+    prompt_cache_hit_tokens?: number;
+    completion_tokens_details?: { reasoning_tokens?: number };
+    prompt_tokens_details?: { cached_tokens?: number };
+    cached_tokens?: number;
+    cache_read_input_tokens?: number;
+  };
+  degradedToText?: boolean;
+  retries?: number;
+}
+
+export type LlmCaller = (request: ChatRequest) => Promise<ChatResult>;
+
+export interface ToolTraceEntry {
+  round: number;
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  ok: boolean;
+  durationMs: number;
+  resultChars: number;
+  resultSnippet?: string;
+  error?: string;
+}
+
+export type AgentRunStatus =
+  | 'running'
+  | 'awaiting_approval'
+  | 'completed'
+  | 'rejected'
+  | 'aborted_conflict'
+  | 'expired'
+  | 'degraded'
+  | 'failed';
+
+export interface AgentRunSnapshot {
+  runId: string;
+  version: 2;
+  status: AgentRunStatus;
+  origin: ToolOrigin;
+  channel: ChannelType;
+  conversationId: string;
+  senderId: string;
+  senderRole: CanonicalSender['role'];
+  system: string;
+  round: number;
+  maxRounds: number;
+  deadlineMs: number;
+  messages: ChatMessage[];
+  roundToolCalls: Array<{ id: string; name: string; args: Record<string, any> }>;
+  completedToolOutputs: Record<string, string>;
+  pendingApprovalCallIds: string[];
+  taintedByUntrustedInput: boolean;
+  lastCallSignature?: string;
+  repeatCallCount: number;
+  usage: TokenUsage;
+  updatedAt: number;
+}
+
+export type ApprovalTicketStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'conflict';
+
+export interface ApprovalTicket {
+  ticketId: string;
+  runId: string;
+  toolCallId: string;
+  toolName: string;
+  riskLevel: ToolRiskLevel;
+  title: string;
+  summary: string;
+  diffPreview?: string;
+  targetPath?: string;
+  expectedSha256?: string;
+  argsJson: string;
+  channel: ChannelType;
+  conversationId: string;
+  approverId: string;
+  status: ApprovalTicketStatus;
+  channelMessageId?: string;
+  expiresAt: number;
+  createdAt: number;
+  resolvedAt?: number;
+}
+
+export interface AgentStepRecord {
+  id?: number;
+  runId: string;
+  round: number;
+  stepType: 'llm' | 'tool' | 'guard' | 'approval' | 'ack' | 'system';
+  toolName?: string;
+  argsJson?: string;
+  resultSnippet?: string;
+  ok: boolean;
+  durationMs: number;
+  error?: string;
+  createdAt: number;
+}
+
+export interface WorkspaceGrant {
+  id: string;
+  label: string;
+  realPath: string;
+  access: 'read-only' | 'read-write';
+  allowInOwnerDirect: boolean;
+  allowReadInGroup: boolean;
+  createdAt: number;
+}
+
+export type FileOperationKind = 'create' | 'patch' | 'overwrite' | 'soft_delete' | 'restore';
+
+export interface FileDiffSummary {
+  path: string;
+  operation: FileOperationKind;
+  bytesBefore: number;
+  bytesAfter: number;
+  linesAdded: number;
+  linesRemoved: number;
+  preview: string;
+}
+
+export interface FileSnapshot {
+  snapshotId: string;
+  runId?: string;
+  grantId: string;
+  targetPath: string;
+  operation: FileOperationKind;
+  backupPath?: string;
+  sha256Before?: string;
+  createdAt: number;
+}
+
+export type TrashRestoreConflictStrategy = 'backup_existing' | 'rename' | 'abort';
+
+export interface TrashItem {
+  trashId: string;
+  grantId: string;
+  runId?: string;
+  originalPath: string;
+  trashPath: string;
+  sizeBytes: number;
+  sha256: string;
+  status: 'active' | 'restored' | 'purged';
+  deletedAt: number;
+  expiresAt: number;
+  restoredAt?: number;
+}

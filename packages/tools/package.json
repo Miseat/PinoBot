@@ -1,0 +1,15 @@
+{
+  "name": "@pinobot/tools",
+  "version": "0.1.0",
+  "description": "PinoBot 内置工具集：纵深防御 FileSandbox（快照/回收站/三策略回滚）与零 Key 联网搜索/防 SSRF 网页精读",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "license": "MIT",
+  "dependencies": {
+    "@pinobot/core": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
+  }
+}
