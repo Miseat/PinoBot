@@ -1,10 +1,11 @@
 /**
- * 多通道生命周期管理器：统一管理钉钉 Stream 与飞书 WS 实例、热重连、状态查询与 SocialCoordinator 桥接。
+ * 多通道生命周期管理器：统一管理钉钉 Stream、飞书 WS 与 QQ OneBot v11 实例、热重连、状态查询与 SocialCoordinator 桥接。
  */
 
 import type { CanonicalEvent, ChannelAdapter, SocialCoordinator } from '@pinobot/core';
 import { DingTalkStreamAdapter } from './dingtalk-stream';
 import { FeishuWsAdapter } from './feishu-ws';
+import { QqOneBotAdapter } from './qq-onebot';
 
 export interface ChannelsRuntimeConfig {
   dingtalk?: {
@@ -21,10 +22,18 @@ export interface ChannelsRuntimeConfig {
     appSecret: string;
     ownerOpenIds?: string[];
   };
+  qqOneBot?: {
+    enabled: boolean;
+    wsUrl: string;
+    accessToken?: string;
+    selfId?: string;
+    ownerUserIds?: string[];
+    groupWhitelist?: string[];
+  };
 }
 
 export interface ChannelStatusSnapshot {
-  channel: 'dingtalk' | 'feishu';
+  channel: 'dingtalk' | 'feishu' | 'qq-onebot';
   enabled: boolean;
   configured: boolean;
   status: string;
@@ -35,8 +44,13 @@ export class ChannelManager {
   private readonly coordinator: SocialCoordinator;
   private dingtalk: DingTalkStreamAdapter | null = null;
   private feishu: FeishuWsAdapter | null = null;
+  private qqOneBot: QqOneBotAdapter | null = null;
   private lastConfig: ChannelsRuntimeConfig = {};
-  private lastErrors: Record<'dingtalk' | 'feishu', string> = { dingtalk: '', feishu: '' };
+  private lastErrors: Record<'dingtalk' | 'feishu' | 'qq-onebot', string> = {
+    dingtalk: '',
+    feishu: '',
+    'qq-onebot': '',
+  };
 
   constructor(coordinator: SocialCoordinator) {
     this.coordinator = coordinator;
@@ -48,7 +62,7 @@ export class ChannelManager {
     } else if (event.type === 'card_action') {
       void this.coordinator.handleCardAction(event.action).catch(() => {});
     } else if (event.type === 'lifecycle' && event.status === 'error') {
-      if (event.channel === 'dingtalk' || event.channel === 'feishu') {
+      if (event.channel === 'dingtalk' || event.channel === 'feishu' || event.channel === 'qq-onebot') {
         this.lastErrors[event.channel] = event.detail || '连接异常';
       }
     }
@@ -57,7 +71,7 @@ export class ChannelManager {
   async applyConfig(config: ChannelsRuntimeConfig): Promise<ChannelStatusSnapshot[]> {
     this.lastConfig = config;
     await this.stopAll();
-    this.lastErrors = { dingtalk: '', feishu: '' };
+    this.lastErrors = { dingtalk: '', feishu: '', 'qq-onebot': '' };
 
     const dt = config.dingtalk;
     if (dt?.enabled && dt.clientId && dt.clientSecret) {
@@ -91,6 +105,23 @@ export class ChannelManager {
       }
     }
 
+    const qqCfg = config.qqOneBot;
+    if (qqCfg?.enabled && qqCfg.wsUrl) {
+      this.qqOneBot = new QqOneBotAdapter({
+        wsUrl: qqCfg.wsUrl,
+        accessToken: qqCfg.accessToken,
+        selfId: qqCfg.selfId,
+        ownerUserIds: qqCfg.ownerUserIds,
+        groupWhitelist: qqCfg.groupWhitelist,
+      });
+      this.coordinator.registerAdapter(this.qqOneBot);
+      try {
+        await this.qqOneBot.start(this.handleEvent);
+      } catch (err: any) {
+        this.lastErrors['qq-onebot'] = String(err?.message || err);
+      }
+    }
+
     return this.getStatuses();
   }
 
@@ -98,12 +129,14 @@ export class ChannelManager {
     const list: ChannelAdapter[] = [];
     if (this.dingtalk) list.push(this.dingtalk);
     if (this.feishu) list.push(this.feishu);
+    if (this.qqOneBot) list.push(this.qqOneBot);
     return list;
   }
 
   getStatuses(): ChannelStatusSnapshot[] {
     const dt = this.lastConfig.dingtalk;
     const fsCfg = this.lastConfig.feishu;
+    const qqCfg = this.lastConfig.qqOneBot;
     return [
       {
         channel: 'dingtalk',
@@ -119,6 +152,13 @@ export class ChannelManager {
         status: this.feishu ? this.feishu.getStatus().status : 'disconnected',
         lastError: this.lastErrors.feishu || (this.feishu?.getStatus().lastError ?? ''),
       },
+      {
+        channel: 'qq-onebot',
+        enabled: Boolean(qqCfg?.enabled),
+        configured: Boolean(qqCfg?.wsUrl),
+        status: this.qqOneBot ? this.qqOneBot.getStatus().status : 'disconnected',
+        lastError: this.lastErrors['qq-onebot'] || (this.qqOneBot?.getStatus().lastError ?? ''),
+      },
     ];
   }
 
@@ -130,6 +170,10 @@ export class ChannelManager {
     if (this.feishu) {
       await this.feishu.stop();
       this.feishu = null;
+    }
+    if (this.qqOneBot) {
+      await this.qqOneBot.stop();
+      this.qqOneBot = null;
     }
   }
 }

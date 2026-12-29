@@ -1,0 +1,425 @@
+/**
+ * QQ OneBot v11 协议桥接适配器（正向 WebSocket，对接 NapCat / Lagrange 等自托管协议端）。
+ *
+ * 特点：
+ * - 零外部运行时依赖（基于 Node 24 原生 globalThis.WebSocket）；
+ * - 兼容 OneBot v11 数组消息段与 CQ 码字符串双格式解析；
+ * - 支持群白名单、@机器人判定、引用消息提取、表情包标记（isSticker: true）；
+ * - QQ 无原生互动审批卡片，高危操作自动降级为文本 /approve <ticketId> 与 /reject <ticketId> 指令。
+ */
+
+import type {
+  ApprovalCardPayload,
+  CanonicalAttachment,
+  CanonicalEvent,
+  CanonicalMessage,
+  ChannelAdapter,
+  ChannelCapabilities,
+  ConversationKind,
+  ReplyDeliveryRequest,
+  ReplyDeliveryResult,
+} from '@pinobot/core';
+import { defaultWsFactory, type WebSocketFactory, type WebSocketLike } from './ws-types';
+
+export interface QqOneBotAdapterConfig {
+  wsUrl: string;
+  accessToken?: string;
+  selfId?: string;
+  ownerUserIds?: string[];
+  groupWhitelist?: string[];
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
+  wsFactory?: WebSocketFactory;
+  now?: () => number;
+}
+
+interface OneBotSegment {
+  type: string;
+  data?: Record<string, any>;
+}
+
+const CQ_TAG_RE = /\[CQ:([a-zA-Z0-9_.-]+)(?:,([^\]]*))?\]/g;
+
+function unescapeCq(value: string): string {
+  return String(value || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&#91;/g, '[')
+    .replace(/&#93;/g, ']')
+    .replace(/&#44;/g, ',');
+}
+
+function parseCqStringToSegments(raw: string): OneBotSegment[] {
+  const segs: OneBotSegment[] = [];
+  let lastIndex = 0;
+  CQ_TAG_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CQ_TAG_RE.exec(raw)) !== null) {
+    if (match.index > lastIndex) {
+      segs.push({ type: 'text', data: { text: unescapeCq(raw.slice(lastIndex, match.index)) } });
+    }
+    const segType = match[1];
+    const data: Record<string, string> = {};
+    if (match[2]) {
+      for (const pair of match[2].split(',')) {
+        const eqIdx = pair.indexOf('=');
+        if (eqIdx > 0) {
+          const k = pair.slice(0, eqIdx).trim();
+          const v = unescapeCq(pair.slice(eqIdx + 1));
+          data[k] = v;
+        }
+      }
+    }
+    segs.push({ type: segType, data });
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < raw.length) {
+    segs.push({ type: 'text', data: { text: unescapeCq(raw.slice(lastIndex)) } });
+  }
+  return segs;
+}
+
+function sanitizeUrlForLog(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    if (u.searchParams.has('access_token')) {
+      u.searchParams.set('access_token', '****');
+    }
+    return u.toString();
+  } catch {
+    return rawUrl.replace(/access_token=[^&]+/gi, 'access_token=****');
+  }
+}
+
+export class QqOneBotAdapter implements ChannelAdapter {
+  readonly channel = 'qq-onebot' as const;
+  readonly capabilities: ChannelCapabilities = {
+    supportsQuote: true,
+    supportsMention: true,
+    supportsReaction: false,
+    supportsInteractiveCard: false,
+    supportsFileUpload: false,
+    supportsStreamingEdit: false,
+    maxTextLength: 4500,
+  };
+
+  private readonly cfg: Required<Pick<QqOneBotAdapterConfig, 'wsUrl' | 'reconnectBaseMs' | 'reconnectMaxMs'>> & QqOneBotAdapterConfig;
+  private readonly wsFactory: WebSocketFactory;
+  private readonly now: () => number;
+  private readonly ownerSet: Set<string>;
+  private readonly groupWhitelistSet: Set<string>;
+
+  private ws: WebSocketLike | null = null;
+  private onEvent: ((event: CanonicalEvent) => void) | null = null;
+  private stopped = true;
+  private reconnectAttempt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private echoSeq = 0;
+  private selfId: string;
+  private status: 'disconnected' | 'connecting' | 'connected' | 'error' = 'disconnected';
+  private lastError = '';
+
+  constructor(config: QqOneBotAdapterConfig) {
+    this.cfg = {
+      ...config,
+      wsUrl: String(config.wsUrl || '').trim(),
+      reconnectBaseMs: Math.max(200, config.reconnectBaseMs ?? 2000),
+      reconnectMaxMs: Math.max(1000, config.reconnectMaxMs ?? 30_000),
+    };
+    this.wsFactory = config.wsFactory || defaultWsFactory;
+    this.now = config.now || (() => Date.now());
+    this.ownerSet = new Set((config.ownerUserIds || []).map((s) => String(s).trim()).filter(Boolean));
+    this.groupWhitelistSet = new Set((config.groupWhitelist || []).map((s) => String(s).trim()).filter(Boolean));
+    this.selfId = String(config.selfId || '').trim();
+  }
+
+  getStatus(): { status: string; lastError: string } {
+    return { status: this.status, lastError: this.lastError };
+  }
+
+  private buildConnectUrl(): string {
+    const raw = this.cfg.wsUrl;
+    const token = String(this.cfg.accessToken || '').trim();
+    if (!token) return raw;
+    try {
+      const u = new URL(raw);
+      u.searchParams.set('access_token', token);
+      return u.toString();
+    } catch {
+      const sep = raw.includes('?') ? '&' : '?';
+      return `${raw}${sep}access_token=${encodeURIComponent(token)}`;
+    }
+  }
+
+  async start(onEvent: (event: CanonicalEvent) => void): Promise<void> {
+    if (!this.cfg.wsUrl) {
+      throw new Error('QQ OneBot 启动失败：缺少 wsUrl（如 ws://127.0.0.1:3001）');
+    }
+    this.onEvent = onEvent;
+    this.stopped = false;
+    this.reconnectAttempt = 0;
+    this.connectOnce();
+  }
+
+  private connectOnce(): void {
+    if (this.stopped) return;
+    this.status = 'connecting';
+    const targetUrl = this.buildConnectUrl();
+    let ws: WebSocketLike;
+    try {
+      ws = this.wsFactory(targetUrl);
+    } catch (err: any) {
+      this.status = 'error';
+      this.lastError = `连接失败 (${sanitizeUrlForLog(targetUrl)}): ${String(err?.message || err)}`;
+      this.onEvent?.({ type: 'lifecycle', channel: 'qq-onebot', status: 'error', detail: this.lastError });
+      this.scheduleReconnect();
+      return;
+    }
+
+    this.ws = ws;
+    ws.addEventListener('open', () => {
+      this.status = 'connected';
+      this.lastError = '';
+      this.reconnectAttempt = 0;
+      this.onEvent?.({ type: 'lifecycle', channel: 'qq-onebot', status: 'connected' });
+    });
+    ws.addEventListener('message', (event: any) => {
+      const raw = typeof event?.data === 'string' ? event.data : String(event?.data ?? '');
+      this.handleRawPayload(raw);
+    });
+    ws.addEventListener('error', (err: any) => {
+      const msg = String(err?.message || 'websocket-error').replace(/access_token=[^&\s]+/gi, 'access_token=****');
+      this.lastError = msg;
+      this.status = 'error';
+      this.onEvent?.({ type: 'lifecycle', channel: 'qq-onebot', status: 'error', detail: this.lastError });
+    });
+    ws.addEventListener('close', () => {
+      if (this.ws === ws) this.ws = null;
+      if (this.stopped) {
+        this.status = 'disconnected';
+        this.onEvent?.({ type: 'lifecycle', channel: 'qq-onebot', status: 'disconnected' });
+        return;
+      }
+      this.status = 'disconnected';
+      this.onEvent?.({ type: 'lifecycle', channel: 'qq-onebot', status: 'disconnected', detail: 'reconnecting' });
+      this.scheduleReconnect();
+    });
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer) return;
+    const delay = Math.min(this.cfg.reconnectMaxMs, this.cfg.reconnectBaseMs * Math.pow(1.6, this.reconnectAttempt));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connectOnce();
+    }, Math.round(delay));
+  }
+
+  private handleRawPayload(raw: string): void {
+    let payload: any;
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    // 忽略心跳与生命周期 meta_event，以及 action echo 响应
+    if (payload.post_type === 'meta_event' || (payload.echo && !payload.post_type)) {
+      if (payload.self_id && !this.selfId) this.selfId = String(payload.self_id);
+      return;
+    }
+    if (payload.post_type !== 'message') return;
+
+    const eventSelfId = payload.self_id != null ? String(payload.self_id) : '';
+    if (eventSelfId && !this.selfId) this.selfId = eventSelfId;
+    const activeSelfId = this.selfId || eventSelfId;
+
+    const senderId = String(payload.user_id ?? payload.sender?.user_id ?? '').trim();
+    if (!senderId) return;
+    if (activeSelfId && senderId === activeSelfId) return;
+
+    const isGroup = payload.message_type === 'group';
+    const groupId = payload.group_id != null ? String(payload.group_id).trim() : '';
+    if (isGroup) {
+      if (!groupId) return;
+      if (this.groupWhitelistSet.size > 0 && !this.groupWhitelistSet.has(groupId)) return;
+    }
+
+    const conversationKind: ConversationKind = isGroup ? 'group' : 'direct';
+    const conversationId = isGroup ? `group:${groupId}` : `private:${senderId}`;
+
+    const segments: OneBotSegment[] = Array.isArray(payload.message)
+      ? payload.message
+      : typeof payload.message === 'string'
+        ? parseCqStringToSegments(payload.message)
+        : typeof payload.raw_message === 'string'
+          ? parseCqStringToSegments(payload.raw_message)
+          : [];
+
+    const textParts: string[] = [];
+    const attachments: CanonicalAttachment[] = [];
+    const mentionedUserIds: string[] = [];
+    let mentionsBot = false;
+    let quoteMessageId: string | undefined;
+
+    for (const seg of segments) {
+      const segType = String(seg?.type || '');
+      const data = seg?.data || {};
+      if (segType === 'text') {
+        const t = String(data.text ?? '');
+        if (t) textParts.push(t);
+      } else if (segType === 'at') {
+        const qq = String(data.qq ?? '').trim();
+        if (qq && qq !== 'all') {
+          mentionedUserIds.push(qq);
+          if (activeSelfId && qq === activeSelfId) mentionsBot = true;
+        }
+      } else if (segType === 'reply') {
+        const rid = String(data.id ?? '').trim();
+        if (rid && !quoteMessageId) quoteMessageId = rid;
+      } else if (segType === 'image') {
+        const subType = String(data.sub_type ?? data.subType ?? '');
+        const summary = String(data.summary ?? '');
+        const isSticker = subType === '1' || summary.includes('动画表情') || summary.includes('表情');
+        attachments.push({
+          kind: isSticker ? 'sticker' : 'image',
+          url: data.url ? String(data.url) : undefined,
+          name: data.file ? String(data.file) : undefined,
+          isSticker,
+        });
+      } else if (segType === 'face' || segType === 'mface' || segType === 'marketface') {
+        attachments.push({
+          kind: 'sticker',
+          id: data.id != null ? String(data.id) : (data.emoji_id != null ? String(data.emoji_id) : undefined),
+          name: data.summary ? String(data.summary) : undefined,
+          isSticker: true,
+        });
+      } else if (segType === 'record') {
+        attachments.push({ kind: 'audio', url: data.url ? String(data.url) : undefined });
+      } else if (segType === 'video') {
+        attachments.push({ kind: 'video', url: data.url ? String(data.url) : undefined });
+      } else if (segType === 'file') {
+        attachments.push({ kind: 'file', name: data.file ? String(data.file) : undefined, url: data.url ? String(data.url) : undefined });
+      }
+    }
+
+    const displayName = String(payload.sender?.card || payload.sender?.nickname || senderId).trim();
+    const senderRoleRaw = String(payload.sender?.role || 'member');
+    const isOwner = this.ownerSet.has(senderId);
+    const role: CanonicalMessage['sender']['role'] = isOwner
+      ? 'owner'
+      : (senderRoleRaw === 'owner' || senderRoleRaw === 'admin' ? 'admin' : 'member');
+
+    const timestampMs = payload.time != null
+      ? (Number(payload.time) < 1e12 ? Number(payload.time) * 1000 : Number(payload.time))
+      : this.now();
+
+    const msg: CanonicalMessage = {
+      channel: 'qq-onebot',
+      conversationId,
+      conversationKind,
+      messageId: String(payload.message_id ?? `qq_${timestampMs}`),
+      sender: {
+        id: senderId,
+        displayName,
+        role,
+        isBot: false,
+      },
+      text: textParts.join('').trim(),
+      attachments,
+      mentionsBot: isGroup ? mentionsBot : true,
+      mentionedUserIds,
+      quote: quoteMessageId ? { messageId: quoteMessageId } : undefined,
+      timestamp: timestampMs,
+      raw: payload,
+    };
+
+    this.onEvent?.({ type: 'message', message: msg });
+  }
+
+  async sendMessage(req: ReplyDeliveryRequest): Promise<ReplyDeliveryResult> {
+    if (!this.ws || this.status !== 'connected') {
+      return { ok: false, error: 'QQ OneBot WebSocket 未连接' };
+    }
+    const conv = String(req.conversationId || '');
+    const isGroup = conv.startsWith('group:');
+    const targetIdStr = conv.replace(/^(group|private):/, '').trim();
+    if (!targetIdStr) {
+      return { ok: false, error: `无效的 QQ 会话 ID: ${conv}` };
+    }
+    const numericId = /^\d+$/.test(targetIdStr) ? Number(targetIdStr) : targetIdStr;
+
+    const segments: OneBotSegment[] = [];
+    if (req.quoteMessageId && !req.noQuote) {
+      segments.push({ type: 'reply', data: { id: String(req.quoteMessageId) } });
+    }
+    for (const uid of req.mentionUserIds || []) {
+      if (uid) segments.push({ type: 'at', data: { qq: String(uid) } });
+    }
+    const bodyText = String(req.text || '').slice(0, this.capabilities.maxTextLength);
+    segments.push({ type: 'text', data: { text: segments.length > 0 ? ` ${bodyText}` : bodyText } });
+
+    this.echoSeq += 1;
+    const echo = `pino_ob_${this.now()}_${this.echoSeq}`;
+    const action = isGroup ? 'send_group_msg' : 'send_private_msg';
+    const params = isGroup
+      ? { group_id: numericId, message: segments }
+      : { user_id: numericId, message: segments };
+
+    try {
+      this.ws.send(JSON.stringify({ action, params, echo }));
+      return { ok: true, messageId: echo };
+    } catch (err: any) {
+      return { ok: false, error: String(err?.message || err) };
+    }
+  }
+
+  async sendApprovalCard(
+    conversationId: string,
+    payload: ApprovalCardPayload,
+  ): Promise<{ ok: boolean; channelMessageId?: string; error?: string }> {
+    const lines = [
+      `[审批请求 · ${payload.riskLevel}] ${payload.title}`,
+      `摘要：${payload.summary}`,
+    ];
+    if (payload.diffPreview) {
+      lines.push(`预览：\n${payload.diffPreview.slice(0, 400)}`);
+    }
+    lines.push(`请回复以下命令确认：`);
+    lines.push(`批准：/approve ${payload.ticketId}`);
+    lines.push(`拒绝：/reject ${payload.ticketId}`);
+    const res = await this.sendMessage({
+      channel: 'qq-onebot',
+      conversationId,
+      text: lines.join('\n'),
+      noQuote: true,
+    });
+    return {
+      ok: res.ok,
+      channelMessageId: res.messageId ? `qq_text_${payload.ticketId}` : undefined,
+      error: res.error,
+    };
+  }
+
+  async updateApprovalCard(
+    _channelMessageId: string,
+    _state: 'approved' | 'rejected' | 'expired' | 'conflict',
+    _note?: string,
+  ): Promise<void> {
+    // QQ OneBot 无原生卡片更新接口，结果由 SocialCoordinator 统一回复文本消息
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      try { ws.close(); } catch { /* ignore */ }
+    }
+    this.status = 'disconnected';
+  }
+}

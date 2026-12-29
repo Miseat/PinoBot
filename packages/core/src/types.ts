@@ -2,8 +2,107 @@
  * PinoBot 核心契约与平台无关类型定义（对齐架构设计与接口契约 v0.2.0）。
  */
 
-export type ChannelType = 'dingtalk' | 'feishu' | 'local-webui';
+export type ChannelType = 'dingtalk' | 'feishu' | 'qq-onebot' | 'local-webui';
 export type ConversationKind = 'direct' | 'group';
+
+export interface GroupOverrideConfig {
+  channel: ChannelType;
+  conversationId: string;
+  label?: string;
+  enabled: boolean;
+  proactiveInGroup?: boolean;
+  readOnly?: boolean;
+  personaOverride?: string;
+}
+
+export interface SocialPolicyConfig {
+  proactiveInGroup: boolean;
+  quoteMode: 'smart' | 'always' | 'off';
+  burstInitialMs: number;
+  burstMaxWaitMs: number;
+  burstMaxMessages: number;
+  lockMaxDurationMs: number;
+  ackHintText: string;
+}
+
+export interface MonitorQueryOptions {
+  startMs?: number;
+  endMs?: number;
+  channel?: string;
+  conversationId?: string;
+  priceInputPerM?: number;
+  priceOutputPerM?: number;
+  priceCachePerM?: number;
+}
+
+export interface MonitorDailyBucket {
+  date: string;
+  totalRuns: number;
+  completedRuns: number;
+  failedRuns: number;
+  tokensIn: number;
+  tokensOut: number;
+  cacheTokens: number;
+  estimatedCostCny: number;
+}
+
+export interface MonitorChannelStat {
+  channel: string;
+  totalRuns: number;
+  completedRuns: number;
+  failedRuns: number;
+  tokensIn: number;
+  tokensOut: number;
+  cacheTokens: number;
+  cacheHitRate: number;
+}
+
+export interface MonitorConversationStat {
+  channel: string;
+  conversationId: string;
+  totalRuns: number;
+  completedRuns: number;
+  failedRuns: number;
+  tokensIn: number;
+  tokensOut: number;
+  cacheTokens: number;
+  cacheHitRate: number;
+  avgLatencyMs: number;
+}
+
+export interface MonitorSummary {
+  totalRuns: number;
+  completedRuns: number;
+  failedRuns: number;
+  waitingApprovalRuns: number;
+  successRate: number;
+  failRate: number;
+  tokensIn: number;
+  tokensOut: number;
+  cacheTokens: number;
+  cacheHitRate: number;
+  estimatedCostCny: number;
+  avgLatencyMs: number;
+  latencyP50Ms: number;
+  latencyP95Ms: number;
+  latencyP99Ms: number;
+  daily: MonitorDailyBucket[];
+  byChannel: MonitorChannelStat[];
+  byConversation: MonitorConversationStat[];
+  recentRuns: Array<{
+    runId: string;
+    channel: string;
+    conversationId: string;
+    origin: string;
+    status: string;
+    tokensIn: number;
+    tokensOut: number;
+    cacheTokens: number;
+    durationMs: number;
+    error?: string;
+    startedAt: number;
+  }>;
+}
 
 export interface CanonicalAttachment {
   kind: 'image' | 'sticker' | 'file' | 'audio' | 'video' | 'card';

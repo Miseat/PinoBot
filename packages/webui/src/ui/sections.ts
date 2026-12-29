@@ -1,0 +1,507 @@
+/**
+ * PinoBot WebUI 四区 12 页 HTML 骨架（方案 1：四区标准运维版）。
+ */
+
+export const WEBUI_SIDEBAR_HTML = `
+  <nav>
+    <div class="nav-group">工作台</div>
+    <button class="active" data-tab="overview" onclick="switchTab('overview', this)"><span>总览</span></button>
+    <button data-tab="chat" onclick="switchTab('chat', this)">
+      <span>对话与审批</span><span id="pendingCountBadge" class="badge pending" style="display:none">0</span>
+    </button>
+
+    <div class="nav-group">通道与拟人</div>
+    <button data-tab="channels" onclick="switchTab('channels', this)"><span>通道接入</span></button>
+    <button data-tab="persona" onclick="switchTab('persona', this)"><span>人设与分群配置</span></button>
+    <button data-tab="memory" onclick="switchTab('memory', this)"><span>记忆库</span></button>
+
+    <div class="nav-group">沙箱与扩展</div>
+    <button data-tab="sandbox" onclick="switchTab('sandbox', this)"><span>文件沙箱</span></button>
+    <button data-tab="builder" onclick="switchTab('builder', this)"><span>插件工坊</span></button>
+    <button data-tab="market" onclick="switchTab('market', this)"><span>插件市场</span></button>
+
+    <div class="nav-group">观测与运维</div>
+    <button data-tab="monitor" onclick="switchTab('monitor', this)"><span>监控统计</span></button>
+    <button data-tab="trace" onclick="switchTab('trace', this)"><span>Trace 回放</span></button>
+    <button data-tab="logs" onclick="switchTab('logs', this)"><span>实时日志</span></button>
+    <button data-tab="settings" onclick="switchTab('settings', this)"><span>模型与安全设置</span></button>
+  </nav>
+`;
+
+export const WEBUI_SECTIONS_HTML = `
+    <!-- 1. 总览 -->
+    <section id="tab-overview" class="tab active">
+      <div class="row" style="justify-content:space-between;margin-bottom:14px;">
+        <div>
+          <h2 style="margin:0;font-size:20px;">运行总览</h2>
+          <div class="muted">实时聚合自本地 SQLite <span class="mono">agent_runs</span> 表 · 免装额外监控插件</div>
+        </div>
+        <div class="row">
+          <button class="btn sm" onclick="switchTabById('chat')">进入对话与审批</button>
+          <button class="btn primary sm" onclick="loadOverview()">刷新看板</button>
+        </div>
+      </div>
+
+      <div class="grid-4">
+        <div class="kpi">
+          <div class="kpi-label"><span>今日调用</span><span>runs</span></div>
+          <div class="kpi-value" id="ovTodayCalls">0</div>
+          <div class="kpi-sub" id="ovTodaySub">成功 0 · 失败 0 · 待审批 0</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label"><span>成功率</span><span>目标 ≥99%</span></div>
+          <div class="kpi-value" id="ovSuccessRate">100%</div>
+          <div class="kpi-sub" id="ovFailSub">失败率 0.0%</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label"><span>KV Cache 命中率</span><span>前缀复用</span></div>
+          <div class="kpi-value" id="ovCacheRate">0.0%</div>
+          <div class="kpi-sub" id="ovCacheSub">命中 0 / 输入 0</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label"><span>预估成本（今日）</span><span>CNY</span></div>
+          <div class="kpi-value" id="ovCost">¥0.0000</div>
+          <div class="kpi-sub" id="ovLatencySub">平均耗时 0ms · 插件 0</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <h2 style="margin:0;">多通道状态灯</h2>
+          <button class="btn sm" onclick="switchTabById('channels')">管理通道 →</button>
+        </div>
+        <div id="ovChannelsRow" class="row"></div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <h2 style="margin:0;">最近 7 天调用趋势</h2>
+          <button class="btn sm" onclick="switchTabById('monitor')">查看详细监控 →</button>
+        </div>
+        <svg id="ovTrendSvg" class="chart-svg" viewBox="0 0 720 210"></svg>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <h2 style="margin:0;">最近调用明细</h2>
+          <button class="btn sm" onclick="switchTabById('trace')">Trace 回放 →</button>
+        </div>
+        <table>
+          <thead><tr><th>时间</th><th>通道</th><th>会话</th><th>Token (入/出/缓)</th><th>耗时</th><th>状态</th></tr></thead>
+          <tbody id="ovRecentBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 2. 对话与审批 -->
+    <section id="tab-chat" class="tab">
+      <div class="chat-box">
+        <div id="chatMessages" class="chat-messages"></div>
+        <div class="card" style="margin:0;padding:10px 12px;">
+          <div class="row" style="margin-bottom:8px;">
+            <label class="muted">模拟身份：</label>
+            <select id="originSelect">
+              <option value="local-webui|local-webui">本机控制台（local-webui）</option>
+              <option value="owner-direct|dingtalk">钉钉主人私聊（owner-direct）</option>
+              <option value="group|dingtalk">钉钉群聊（group · 硬禁写删）</option>
+              <option value="owner-direct|qq-onebot">QQ 主人私聊（owner-direct）</option>
+              <option value="group|qq-onebot">QQ 群聊（group · 硬禁写删）</option>
+            </select>
+            <button class="btn sm" onclick="quickFill('列目录')">试试列目录</button>
+            <button class="btn sm" onclick="quickFill('查看回收站')">查回收站</button>
+            <button class="btn sm" onclick="quickFill('掷骰子 d20')">掷骰子(需插件)</button>
+            <button class="btn sm" onclick="refreshPendingTickets()">刷新审批单</button>
+          </div>
+          <div class="row" style="flex-wrap:nowrap;">
+            <input id="chatInput" style="flex:1;" placeholder="输入消息或命令，回车发送..." onkeydown="if(event.key==='Enter')sendChat()" />
+            <button class="btn primary" onclick="sendChat()">发送</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 通道接入 -->
+    <section id="tab-channels" class="tab">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <h2 style="margin:0;">通道接入与状态</h2>
+            <div class="muted">官方通道免公网即插即用；QQ 拟人群聊通过 OneBot v11 协议桥接接入。</div>
+          </div>
+          <div class="row">
+            <button class="btn" onclick="saveChannelSettings()">保存通道配置</button>
+            <button class="btn primary" onclick="reconnectChannels()">应用配置并重连</button>
+          </div>
+        </div>
+        <div id="channelStatusRow" class="row" style="margin-top:12px;"></div>
+      </div>
+
+      <div class="section-banner official">
+        <strong>官方免公网通道（新手推荐）</strong>
+        <span>填凭证即可建连，支持原生互动审批卡片，无需公网 IP / 域名</span>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>钉钉 Stream（首发）</h3>
+          <div class="field"><label><input type="checkbox" id="dtEnabled" /> 启用钉钉长连接</label></div>
+          <div class="field"><label>Client ID (AppKey)</label><input id="dtClientId" /></div>
+          <div class="field"><label>Client Secret（留空保留原值）</label><input id="dtClientSecret" type="password" /></div>
+          <div class="field"><label>主人 UserId / StaffId（逗号分隔）</label><input id="dtOwners" /></div>
+          <div class="field"><label>互动卡片模板 ID（可选，不填走免模板卡片）</label><input id="dtCardTpl" /></div>
+          <div class="field"><label><input type="checkbox" id="dtProactive" /> 开启群聊主动攒批接话</label></div>
+        </div>
+        <div class="card">
+          <h3>飞书 WebSocket（次发）</h3>
+          <div class="field"><label><input type="checkbox" id="fsEnabled" /> 启用飞书长连接</label></div>
+          <div class="field"><label>App ID</label><input id="fsAppId" /></div>
+          <div class="field"><label>App Secret（留空保留原值）</label><input id="fsAppSecret" type="password" /></div>
+          <div class="field"><label>主人 open_id（逗号分隔）</label><input id="fsOwners" /></div>
+          <div class="field"><label><input type="checkbox" id="fsProactive" /> 开启群聊主动攒批接话</label></div>
+        </div>
+      </div>
+
+      <div class="section-banner bridge">
+        <strong>自托管协议桥接（进阶 · 拟人群聊）</strong>
+        <span>需自行运行 NapCat / Lagrange 等 OneBot v11 协议端；审批自动降级为 /approve 文本指令</span>
+      </div>
+      <div class="card">
+        <h3>QQ（OneBot v11 · 正向 WebSocket）</h3>
+        <div class="grid-2">
+          <div class="field"><label><input type="checkbox" id="qqEnabled" /> 启用 QQ OneBot v11 桥接</label></div>
+          <div class="field"><label><input type="checkbox" id="qqProactive" /> 开启 QQ 群聊主动攒批接话</label></div>
+          <div class="field"><label>WebSocket 地址（正向 WS）</label><input id="qqWsUrl" placeholder="ws://127.0.0.1:3001" /></div>
+          <div class="field"><label>Access Token（可选，留空保留原值）</label><input id="qqAccessToken" type="password" /></div>
+          <div class="field"><label>机器人 QQ 号（selfId，用于精准判定 @）</label><input id="qqSelfId" placeholder="可选，收到事件后也会自动学习" /></div>
+          <div class="field"><label>主人 QQ 号（逗号分隔，审批与私聊权限）</label><input id="qqOwners" /></div>
+        </div>
+        <div class="field"><label>群白名单（逗号分隔，留空表示监听所有群）</label><input id="qqGroupWhitelist" placeholder="例如：1103369527, 343850842" /></div>
+      </div>
+    </section>
+
+    <!-- 4. 人设与分群配置 -->
+    <section id="tab-persona" class="tab">
+      <div class="card">
+        <h2>全局人设与拟人策略</h2>
+        <div class="field"><label>全局 System Prompt（静态前缀固定以优化 KV Cache）</label><textarea id="spSystemPrompt" rows="3"></textarea></div>
+        <div class="grid-3">
+          <div class="field"><label>引用回复模式</label>
+            <select id="spQuoteMode">
+              <option value="smart">智能引用（smart · 推荐）</option>
+              <option value="always">始终引用（always）</option>
+              <option value="off">关闭引用（off）</option>
+            </select>
+          </div>
+          <div class="field"><label>攒批初始等待（ms）</label><input id="spBurstInit" type="number" min="200" /></div>
+          <div class="field"><label>攒批总等待上限（ms）</label><input id="spBurstMaxWait" type="number" min="500" /></div>
+          <div class="field"><label>攒批最大消息数</label><input id="spBurstMaxMsgs" type="number" min="1" /></div>
+          <div class="field"><label>目标锁定时长 TTL（ms）</label><input id="spLockTtl" type="number" min="1000" /></div>
+          <div class="field"><label>慢任务先回执文案（Ack-first）</label><input id="spAckHint" /></div>
+        </div>
+        <div class="row" style="justify-content:space-between;">
+          <label><input type="checkbox" id="spProactive" /> 全局默认开启群聊主动攒批接话</label>
+          <button class="btn primary" onclick="saveSocialPolicy()">保存人设与拟人参数</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>分群独立覆盖配置</h2>
+        <p class="muted" style="margin-top:0;">按通道 + 会话/群 ID 覆盖全局设置（支持单群静音停用、独立开关主动接话、或设置专属人设）。QQ 群会话 ID 格式：<span class="mono">group:群号</span>。</p>
+        <div class="grid-3">
+          <div class="field"><label>通道</label>
+            <select id="goChannel">
+              <option value="qq-onebot">qq-onebot</option>
+              <option value="dingtalk">dingtalk</option>
+              <option value="feishu">feishu</option>
+            </select>
+          </div>
+          <div class="field"><label>群/会话 ID</label><input id="goConvId" placeholder="例如：group:1103369527" /></div>
+          <div class="field"><label>备注名</label><input id="goLabel" placeholder="例如：技术交流群" /></div>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <label><input type="checkbox" id="goEnabled" checked /> 启用该群</label>
+          <label>主动接话：
+            <select id="goProactive">
+              <option value="inherit">继承全局</option>
+              <option value="true">强制开启</option>
+              <option value="false">强制关闭</option>
+            </select>
+          </label>
+          <input id="goPersona" style="flex:1;min-width:200px;" placeholder="该群专属人设覆盖（可选）" />
+          <button class="btn primary sm" onclick="addGroupOverride()">添加 / 更新分群规则</button>
+        </div>
+        <table>
+          <thead><tr><th>通道</th><th>会话 ID</th><th>备注</th><th>状态</th><th>主动接话</th><th>专属人设</th><th>操作</th></tr></thead>
+          <tbody id="groupOverridesBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 5. 记忆库 -->
+    <section id="tab-memory" class="tab">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <h2 style="margin:0;">长期记忆库（SQLite 去重持久化）</h2>
+          <span class="muted" id="memTotalLabel">共 0 条</span>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <select id="memFilterScope" onchange="loadMemories()">
+            <option value="">全部作用域</option>
+            <option value="global">全局（global）</option>
+            <option value="group">群聊（group）</option>
+            <option value="user">用户（user）</option>
+          </select>
+          <input id="memSearch" style="flex:1;min-width:160px;" placeholder="搜索内容、分类或作用域..." onkeydown="if(event.key==='Enter')loadMemories()" />
+          <button class="btn sm" onclick="loadMemories()">搜索</button>
+        </div>
+        <div class="row" style="margin-bottom:12px;">
+          <select id="memScopeKind">
+            <option value="global">global</option>
+            <option value="group">group</option>
+            <option value="user">user</option>
+          </select>
+          <input id="memScopeId" style="width:150px;" value="global" placeholder="scopeId" />
+          <input id="memCategory" style="width:120px;" value="preference" placeholder="分类" />
+          <input id="memContent" style="flex:1;min-width:200px;" placeholder="新增一条长期记忆，例如：主人偏好简洁中文总结" />
+          <button class="btn primary sm" onclick="addMemory()">添加记忆</button>
+        </div>
+        <table><thead><tr><th>作用域</th><th>分类</th><th>内容</th><th>更新时间</th><th>操作</th></tr></thead><tbody id="memoriesBody"></tbody></table>
+      </div>
+    </section>
+
+    <!-- 6. 文件沙箱（页内子 Tab：授权目录 / 写前快照 / 回收站） -->
+    <section id="tab-sandbox" class="tab">
+      <div class="subtabs">
+        <button class="active" data-subtab="sb-grants" onclick="switchSubTab('sb-grants', this)">授权目录</button>
+        <button data-subtab="sb-snapshots" onclick="switchSubTab('sb-snapshots', this)">写前快照</button>
+        <button data-subtab="sb-trash" onclick="switchSubTab('sb-trash', this)">回收站（三策略还原）</button>
+      </div>
+
+      <div id="sb-grants" class="subtab active">
+        <div class="card">
+          <h2>添加授权工作目录</h2>
+          <div class="grid-2">
+            <div class="field"><label>目录别名</label><input id="grantLabel" placeholder="例如：项目工作区" /></div>
+            <div class="field"><label>目录绝对路径</label><input id="grantPath" placeholder="例如：D:\\work\\demo" /></div>
+          </div>
+          <div class="row">
+            <select id="grantAccess"><option value="read-write">读写（read-write）</option><option value="read-only">只读（read-only）</option></select>
+            <label><input type="checkbox" id="grantOwnerDirect" checked /> 允许主人私聊访问</label>
+            <label><input type="checkbox" id="grantGroupRead" /> 允许群聊只读</label>
+            <button class="btn primary" onclick="addGrant()">添加授权</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>已授权目录</h2>
+          <table><thead><tr><th>别名</th><th>真实路径</th><th>权限</th><th>操作</th></tr></thead><tbody id="grantsBody"></tbody></table>
+        </div>
+      </div>
+
+      <div id="sb-snapshots" class="subtab">
+        <div class="card">
+          <h2>写前自动快照（Undo Stack）</h2>
+          <table><thead><tr><th>时间</th><th>操作</th><th>目标路径</th><th>操作</th></tr></thead><tbody id="snapshotsBody"></tbody></table>
+        </div>
+      </div>
+
+      <div id="sb-trash" class="subtab">
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+            <h2 style="margin:0;">回收站（同分区软删 · 三策略冲突安全回滚）</h2>
+            <div class="row">
+              <select id="trashConflictMode">
+                <option value="backup_existing">遇到同名冲突：备份新文件后还原（推荐）</option>
+                <option value="rename">遇到同名冲突：重命名还原</option>
+                <option value="abort">遇到同名冲突：中止还原</option>
+              </select>
+              <label><input type="checkbox" id="trashShowAll" onchange="loadTrash()" /> 显示已还原/清理</label>
+            </div>
+          </div>
+          <table><thead><tr><th>状态</th><th>原路径</th><th>大小</th><th>删除时间</th><th>操作</th></tr></thead><tbody id="trashBody"></tbody></table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. 插件工坊 -->
+    <section id="tab-builder" class="tab">
+      <div class="card">
+        <h2>插件工坊对话窗（Builder Chat · worker_threads 隔离）</h2>
+        <p class="muted" style="margin-top:0;">核心源码已锁死不可修改；工坊生成的扩展全部落在 <span class="mono">user-plugins/</span> 并自动执行静态校验 + 隔离 Worker 干跑 + 热重载。离线演练模式可直接输入“帮我写一个倒计时插件”或“帮我写一个问候插件”。</p>
+        <div id="builderMessages" style="max-height:240px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:10px;background:#f8fafc;margin-bottom:10px;display:flex;flex-direction:column;gap:8px;"></div>
+        <div class="row" style="flex-wrap:nowrap;">
+          <input id="builderInput" style="flex:1;" placeholder="用大白话描述你想添加的 bot 插件功能..." onkeydown="if(event.key==='Enter')sendBuilderChat()" />
+          <button class="btn primary" onclick="sendBuilderChat()">生成并干跑上线</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <h2 style="margin:0;">已安装插件（隔离 Worker 管理）</h2>
+          <button class="btn sm" onclick="loadPlugins()">刷新列表</button>
+        </div>
+        <table><thead><tr><th>插件</th><th>状态</th><th>权限</th><th>注册工具/命令</th><th>操作</th></tr></thead><tbody id="pluginsBody"></tbody></table>
+      </div>
+    </section>
+
+    <!-- 8. 插件市场 -->
+    <section id="tab-market" class="tab">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <h2 style="margin:0;">静态索引插件市场（registry.json + SHA-256 校验）</h2>
+            <p class="muted" style="margin:4px 0 0 0;">安装前强制核验权限确认与 SHA-256 摘要，并经过 Zip-Slip 拦截与 Worker 干跑验证。</p>
+          </div>
+          <div class="row">
+            <label class="btn sm" style="cursor:pointer;">导入本地 .zip<input id="importZipFile" type="file" accept=".zip" style="display:none;" onchange="importLocalZip(this)" /></label>
+            <button class="btn sm" onclick="loadMarketplace()">刷新市场</button>
+          </div>
+        </div>
+      </div>
+      <div id="marketGrid" class="market-grid"></div>
+    </section>
+
+    <!-- 9. 监控统计 -->
+    <section id="tab-monitor" class="tab">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;">
+          <h2 style="margin:0;">监控统计</h2>
+          <div class="row">
+            <select id="monChannel" onchange="loadMonitor()">
+              <option value="">全部通道</option>
+              <option value="local-webui">local-webui</option>
+              <option value="dingtalk">dingtalk</option>
+              <option value="feishu">feishu</option>
+              <option value="qq-onebot">qq-onebot</option>
+            </select>
+            <select id="monRange" onchange="loadMonitor()">
+              <option value="1">今日</option>
+              <option value="7" selected>最近 7 天</option>
+              <option value="30">最近 30 天</option>
+              <option value="90">最近 90 天</option>
+            </select>
+            <button class="btn sm" onclick="exportMonitor('csv')">导出 CSV</button>
+            <button class="btn sm" onclick="exportMonitor('json')">导出 JSON</button>
+          </div>
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <span class="muted">自定义日期：</span>
+          <input type="date" id="monStartDate" />
+          <span class="muted">至</span>
+          <input type="date" id="monEndDate" />
+          <button class="btn primary sm" onclick="loadMonitor(true)">查询</button>
+          <input id="monConvId" placeholder="按会话/群 ID 过滤（可选）" style="width:200px;" />
+        </div>
+      </div>
+
+      <div class="grid-4">
+        <div class="kpi"><div class="kpi-label"><span>调用总数</span><span>runs</span></div><div class="kpi-value" id="monCalls">0</div><div class="kpi-sub" id="monCallsSub">成功 0 · 失败 0</div></div>
+        <div class="kpi"><div class="kpi-label"><span>失败率</span><span>异常含冲突/超时</span></div><div class="kpi-value" id="monFailRate">0.0%</div><div class="kpi-sub" id="monTokensSub">Token 入 0 / 出 0</div></div>
+        <div class="kpi"><div class="kpi-label"><span>KV Cache 命中率</span><span>前缀缓存</span></div><div class="kpi-value" id="monCacheRate">0.0%</div><div class="kpi-sub" id="monCacheSub">命中 0</div></div>
+        <div class="kpi"><div class="kpi-label"><span>延迟分位 & 成本</span><span>ms / CNY</span></div><div class="kpi-value" id="monCost">¥0.0000</div><div class="kpi-sub" id="monLatencySub">P50 0 · P95 0 · P99 0</div></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>按通道分布</h3>
+          <table><thead><tr><th>通道</th><th>调用</th><th>成功/失败</th><th>缓存命中</th></tr></thead><tbody id="monChannelBody"></tbody></table>
+        </div>
+        <div class="card">
+          <h3>按群 / 会话排行</h3>
+          <table><thead><tr><th>通道</th><th>会话 ID</th><th>调用</th><th>平均耗时</th></tr></thead><tbody id="monConvBody"></tbody></table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 10. Trace 回放 -->
+    <section id="tab-trace" class="tab">
+      <div class="trace-split">
+        <div class="card" style="margin:0;">
+          <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+            <h2 style="margin:0;">运行记录</h2>
+            <button class="btn sm" onclick="loadRuns()">刷新</button>
+          </div>
+          <div id="runsList"></div>
+        </div>
+        <div class="card" style="margin:0;">
+          <h2>步骤回放明细</h2>
+          <div id="runDetail" class="muted">点击左侧任意运行记录查看完整 LLM / 工具 / 护栏 / 审批链路。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 11. 实时日志 -->
+    <section id="tab-logs" class="tab">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <div class="row">
+            <h2 style="margin:0;">实时日志</h2>
+            <span class="muted" id="logCountLabel">共 0 条</span>
+          </div>
+          <div class="row">
+            <select id="logLevel" onchange="loadLogs()">
+              <option value="all">全部级别</option>
+              <option value="info">INFO</option>
+              <option value="warn">WARN</option>
+              <option value="error">ERROR</option>
+            </select>
+            <input id="logKeyword" placeholder="关键词过滤..." onkeydown="if(event.key==='Enter')loadLogs()" />
+            <button class="btn sm" id="logPauseBtn" onclick="toggleLogPause()">暂停刷新</button>
+            <button class="btn sm" onclick="loadLogs()">立即刷新</button>
+            <button class="btn danger sm" onclick="clearLogs()">清空</button>
+          </div>
+        </div>
+        <div id="logBox" class="log-box"></div>
+      </div>
+    </section>
+
+    <!-- 12. 模型与安全设置 -->
+    <section id="tab-settings" class="tab">
+      <div class="card">
+        <h2>大模型与安全设置</h2>
+        <div class="grid-2">
+          <div class="field"><label>运行模式</label><select id="cfgMode"><option value="demo">离线演练模式（demo · 零 Key）</option><option value="live">真实大模型模式（live）</option></select></div>
+          <div class="field"><label>服务商</label><select id="cfgProvider"><option value="deepseek">DeepSeek</option><option value="openai">OpenAI 兼容</option><option value="gemini">Google Gemini</option></select></div>
+          <div class="field"><label>API Base URL</label><input id="cfgBaseUrl" placeholder="https://api.deepseek.com/v1" /></div>
+          <div class="field"><label>模型名</label><input id="cfgModel" placeholder="deepseek-chat" /></div>
+          <div class="field"><label>API Key（留空保留原明文，绝不回传前端）</label><input id="cfgApiKey" type="password" /></div>
+          <div class="field"><label>单会话日 Token 硬上限（0 表示不限）</label><input id="cfgDailyLimit" type="number" min="0" /></div>
+        </div>
+        <h3>Token 计费单价（用于总览与监控预估成本，元 / 百万 Token）</h3>
+        <div class="grid-3">
+          <div class="field"><label>输入单价（未命中缓存）</label><input id="cfgPriceIn" type="number" step="0.1" min="0" /></div>
+          <div class="field"><label>输出单价</label><input id="cfgPriceOut" type="number" step="0.1" min="0" /></div>
+          <div class="field"><label>缓存命中单价</label><input id="cfgPriceCache" type="number" step="0.05" min="0" /></div>
+        </div>
+        <div class="field"><label>管理控制台密令 adminToken（服务器部署必设）</label><input id="cfgAdminToken" type="password" placeholder="留空不修改" /></div>
+        <button class="btn primary" onclick="saveSettings()">保存设置</button>
+      </div>
+    </section>
+`;
+
+export const WEBUI_WIZARD_HTML = `
+<div id="wizardModal" class="modal-backdrop">
+  <div class="modal">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+      <h2 style="margin:0;">PinoBot 3 分钟新手配置向导</h2>
+      <button class="btn sm" onclick="closeWizard()">关闭</button>
+    </div>
+    <div class="wizard-step">
+      <strong>第 1 步：选模式 & 试跑沙箱</strong>
+      <p class="muted" style="margin:6px 0 0 0;">无需 API Key，默认已在「离线演练模式」就绪。若想接入真实大模型，前往「模型与安全设置」填入 DeepSeek / OpenAI / Gemini Key 并切到 live 模式。</p>
+    </div>
+    <div class="wizard-step">
+      <strong>第 2 步：授权一个测试文件夹</strong>
+      <p class="muted" style="margin:6px 0 0 0;">前往「文件沙箱 → 授权目录」添加一个空测试目录。PinoBot 默认只允许读写白名单目录，并自动启用写前快照与同分区回收站回滚，绝不会误碰系统与 secrets 目录。</p>
+    </div>
+    <div class="wizard-step">
+      <strong>第 3 步：接入聊天通道（钉钉 Stream / 飞书 WS / QQ OneBot）</strong>
+      <ol class="muted" style="margin:6px 0 0 0;padding-left:20px;line-height:1.7;">
+        <li><strong>新手推荐（钉钉 Stream）</strong>：免费个人测试团队 → 企业内部应用 → 机器人开启 Stream 模式，填入 Client ID / Secret 到「通道接入」并重连。</li>
+        <li><strong>进阶拟人群聊（QQ OneBot v11）</strong>：自备 NapCat / Lagrange 正向 WebSocket 服务，在「通道接入 → 自托管协议桥接」填入 <span class="mono">ws://127.0.0.1:3001</span> 即可体验群聊攒批接话与引用回复。</li>
+        <li><strong>分群控制与观测</strong>：在「人设与分群配置」按群独立覆盖开关与人设，在「总览 / 监控统计 / 实时日志」查看调用趋势与排障信息。</li>
+      </ol>
+    </div>
+    <div class="row" style="justify-content:flex-end;margin-top:12px;">
+      <button class="btn primary" onclick="closeWizard()">我知道了，开始使用</button>
+    </div>
+  </div>
+</div>
+`;

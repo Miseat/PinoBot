@@ -5,7 +5,7 @@ import {
   PinoSqliteStore,
   SocialCoordinator,
 } from '@pinobot/core';
-import { DingTalkStreamAdapter, FeishuWsAdapter } from '../dist/index.js';
+import { ChannelManager, DingTalkStreamAdapter, FeishuWsAdapter, QqOneBotAdapter } from '../dist/index.js';
 
 function createMockWebSocket() {
   const listeners = new Map();
@@ -249,6 +249,122 @@ test('FeishuWsAdapter: 零改核心接入消息归一化、互动卡片发送与
   assert.equal(res2.status, 'completed');
   assert.equal(execCount, 1);
   assert.ok(calls.some((c) => c.method === 'PATCH' && c.url.includes('om_123')));
+
+  await adapter.stop();
+  coordinator.dispose();
+  store.close();
+});
+
+test('QqOneBotAdapter: 段数组/CQ码双解析、表情标记、群白名单、发送消息与审批文本降级 + ChannelManager 三通道状态', async () => {
+  const store = new PinoSqliteStore(':memory:');
+  let wsInstance = null;
+  let connectedUrl = '';
+  const adapter = new QqOneBotAdapter({
+    wsUrl: 'ws://127.0.0.1:3001',
+    accessToken: 'qq_tok_secret_123',
+    selfId: '10001',
+    ownerUserIds: ['20002'],
+    groupWhitelist: ['90001'],
+    wsFactory: (url) => {
+      connectedUrl = url;
+      wsInstance = createMockWebSocket();
+      return wsInstance;
+    },
+  });
+
+  const events = [];
+  await adapter.start((ev) => events.push(ev));
+  assert.ok(connectedUrl.includes('access_token=qq_tok_secret_123'));
+  wsInstance.emitOpen();
+
+  // 1) meta_event 心跳忽略
+  wsInstance.emitMessage({ post_type: 'meta_event', meta_event_type: 'heartbeat', self_id: 10001 });
+  assert.equal(events.filter((e) => e.type === 'message').length, 0);
+
+  // 2) 非白名单群过滤
+  wsInstance.emitMessage({
+    post_type: 'message',
+    message_type: 'group',
+    group_id: 99999,
+    user_id: 20002,
+    message: [{ type: 'text', data: { text: '你好' } }],
+  });
+  assert.equal(events.filter((e) => e.type === 'message').length, 0);
+
+  // 3) 段数组解析：@bot + reply + sticker + text
+  wsInstance.emitMessage({
+    post_type: 'message',
+    message_type: 'group',
+    group_id: 90001,
+    user_id: 20002,
+    message_id: 501,
+    time: 1700000000,
+    sender: { nickname: '主人', role: 'member' },
+    message: [
+      { type: 'reply', data: { id: '500' } },
+      { type: 'at', data: { qq: '10001' } },
+      { type: 'text', data: { text: ' 看下这个' } },
+      { type: 'face', data: { id: '178' } },
+    ],
+  });
+
+  // 4) CQ 码字符串解析
+  wsInstance.emitMessage({
+    post_type: 'message',
+    message_type: 'private',
+    user_id: 20002,
+    message_id: 502,
+    raw_message: '[CQ:reply,id=501]帮我查一下&amp;对比',
+  });
+
+  const msgs = events.filter((e) => e.type === 'message').map((e) => e.message);
+  assert.equal(msgs.length, 2);
+  assert.equal(msgs[0].channel, 'qq-onebot');
+  assert.equal(msgs[0].conversationId, 'group:90001');
+  assert.equal(msgs[0].mentionsBot, true);
+  assert.equal(msgs[0].sender.role, 'owner');
+  assert.equal(msgs[0].quote?.messageId, '500');
+  assert.equal(msgs[0].attachments[0]?.isSticker, true);
+  assert.equal(msgs[0].text, '看下这个');
+
+  assert.equal(msgs[1].conversationKind, 'direct');
+  assert.equal(msgs[1].conversationId, 'private:20002');
+  assert.equal(msgs[1].text, '帮我查一下&对比');
+
+  // 5) 发送群消息 + 审批文本降级
+  const sendRes = await adapter.sendMessage({
+    channel: 'qq-onebot',
+    conversationId: 'group:90001',
+    text: '收到啦',
+    quoteMessageId: '501',
+    mentionUserIds: ['20002'],
+  });
+  assert.equal(sendRes.ok, true);
+  const lastSent = wsInstance.sent[wsInstance.sent.length - 1];
+  assert.equal(lastSent.action, 'send_group_msg');
+  assert.equal(lastSent.params.group_id, 90001);
+  assert.equal(lastSent.params.message[0].type, 'reply');
+  assert.equal(lastSent.params.message[1].type, 'at');
+
+  const cardRes = await adapter.sendApprovalCard('private:20002', {
+    ticketId: 'tkt_qq_1',
+    title: '软删除',
+    summary: 'old.log',
+    riskLevel: 'L2_WRITE_APPROVAL',
+    expiresAt: Date.now() + 60_000,
+  });
+  assert.equal(cardRes.ok, true);
+  const cardPacket = wsInstance.sent[wsInstance.sent.length - 1];
+  assert.equal(cardPacket.action, 'send_private_msg');
+  assert.match(cardPacket.params.message[0].data.text, /\/approve tkt_qq_1/);
+
+  // 6) ChannelManager 返回 3 个通道快照
+  const runtime = new PinoAgentRuntime({ store, tools: [], llm: async () => ({ ok: true, text: 'ok' }) });
+  const coordinator = new SocialCoordinator({ store, runtime });
+  const mgr = new ChannelManager(coordinator);
+  const statuses = mgr.getStatuses();
+  assert.equal(statuses.length, 3);
+  assert.deepEqual(statuses.map((s) => s.channel), ['dingtalk', 'feishu', 'qq-onebot']);
 
   await adapter.stop();
   coordinator.dispose();

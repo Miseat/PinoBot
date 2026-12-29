@@ -15,7 +15,7 @@ import { ChannelManager } from '@pinobot/adapters';
 import { ChatProvider, PinoAgentRuntime, PinoSqliteStore, SocialCoordinator } from '@pinobot/core';
 import { PluginHost, PluginMarketplaceClient } from '@pinobot/plugin-host';
 import { LocalFileSandbox, createFileSandboxTools, createReadWebpageTool, createWebSearchTool } from '@pinobot/tools';
-import { PinoConfigStore, createDemoLlmCaller, createWebUiServer } from '@pinobot/webui';
+import { PinoConfigStore, PinoLogBuffer, createDemoLlmCaller, createWebUiServer } from '@pinobot/webui';
 
 const repoRoot = path.resolve(__dirname, '..', '..', '..');
 const host = process.env.PINOBOT_HOST || '127.0.0.1';
@@ -86,13 +86,19 @@ const runtime = new PinoAgentRuntime({
 });
 
 const pubCfg = configStore.getInternalConfig();
+const logBuffer = new PinoLogBuffer(1000);
 coordinator = new SocialCoordinator({
   store,
   runtime,
   getTools: getAllTools,
   personaPrompt: pubCfg.llm.systemPrompt,
-  proactiveInGroup: pubCfg.channels.dingtalk.proactiveInGroup || pubCfg.channels.feishu.proactiveInGroup,
+  proactiveInGroup: pubCfg.social.proactiveInGroup
+    || pubCfg.channels.dingtalk.proactiveInGroup
+    || pubCfg.channels.feishu.proactiveInGroup
+    || pubCfg.channels.qqOneBot.proactiveInGroup,
 });
+coordinator.updateSocialPolicy(pubCfg.social);
+coordinator.setGroupOverrides(pubCfg.groupOverrides);
 const channelManager = new ChannelManager(coordinator);
 
 const server = createWebUiServer({
@@ -102,20 +108,28 @@ const server = createWebUiServer({
   pluginHost,
   marketplace,
   channelManager,
-  version: '0.4.0',
+  coordinator,
+  logBuffer,
+  version: '0.5.0',
 });
 
 async function boot(): Promise<void> {
   const loadedPlugins = await pluginHost.loadAll();
   const chCfg = configStore.getInternalConfig().channels;
-  await channelManager.applyConfig({ dingtalk: chCfg.dingtalk, feishu: chCfg.feishu });
+  const statuses = await channelManager.applyConfig({
+    dingtalk: chCfg.dingtalk,
+    feishu: chCfg.feishu,
+    qqOneBot: chCfg.qqOneBot,
+  });
+  logBuffer.info('server', `启动完成，已发现插件 ${loadedPlugins.length} 个`);
+  logBuffer.info('channels', `通道状态: ${statuses.map((s) => `${s.channel}=${s.status}`).join(', ')}`);
 
   server.listen(port, host, () => {
     const addr = server.address();
     const actualPort = typeof addr === 'object' && addr ? addr.port : port;
     const pub = configStore.getPublicConfig();
     console.log('==============================================');
-    console.log('  PinoBot Server v0.4.0 已启动');
+    console.log('  PinoBot Server v0.5.0 已启动');
     console.log(`  控制台地址: http://${host}:${actualPort}`);
     console.log(`  数据库路径: ${dbPath}`);
     console.log(`  插件目录  : ${pluginsDir} (已发现 ${loadedPlugins.length} 个)`);

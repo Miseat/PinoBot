@@ -16,6 +16,11 @@ import type {
   FileSnapshot,
   MemoryRecord,
   MemoryScopeKind,
+  MonitorChannelStat,
+  MonitorConversationStat,
+  MonitorDailyBucket,
+  MonitorQueryOptions,
+  MonitorSummary,
   PluginInstallSource,
   PluginStateRecord,
   ScheduledTaskRecord,
@@ -683,8 +688,9 @@ export class PinoSqliteStore {
     return this.mapMemoryRow(row);
   }
 
-  listMemories(filter?: { scopeKind?: string; scopeId?: string; limit?: number }): MemoryRecord[] {
-    const limit = Math.max(1, filter?.limit ?? 100);
+  listMemories(filter?: { scopeKind?: string; scopeId?: string; query?: string; limit?: number; offset?: number }): MemoryRecord[] {
+    const limit = Math.max(1, Math.min(500, filter?.limit ?? 100));
+    const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
     const where: string[] = [];
     const params: any[] = [];
     if (filter?.scopeKind) {
@@ -695,11 +701,267 @@ export class PinoSqliteStore {
       where.push('scope_id = ?');
       params.push(filter.scopeId);
     }
+    if (filter?.query && filter.query.trim()) {
+      const q = `%${filter.query.trim()}%`;
+      where.push('(content LIKE ? OR category LIKE ? OR scope_id LIKE ?)');
+      params.push(q, q, q);
+    }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const rows = this.db
-      .prepare(`SELECT * FROM memories ${whereSql} ORDER BY updated_at DESC, id DESC LIMIT ?`)
-      .all(...params, limit);
+      .prepare(`SELECT * FROM memories ${whereSql} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset);
     return rows.map((r) => this.mapMemoryRow(r));
+  }
+
+  countMemories(filter?: { scopeKind?: string; scopeId?: string; query?: string }): number {
+    const where: string[] = [];
+    const params: any[] = [];
+    if (filter?.scopeKind) {
+      where.push('scope_kind = ?');
+      params.push(filter.scopeKind);
+    }
+    if (filter?.scopeId) {
+      where.push('scope_id = ?');
+      params.push(filter.scopeId);
+    }
+    if (filter?.query && filter.query.trim()) {
+      const q = `%${filter.query.trim()}%`;
+      where.push('(content LIKE ? OR category LIKE ? OR scope_id LIKE ?)');
+      params.push(q, q, q);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM memories ${whereSql}`)
+      .get(...params);
+    return Number(row?.cnt || 0);
+  }
+
+  // ==================== Monitor Aggregations ====================
+
+  getMonitorSummary(options?: MonitorQueryOptions): MonitorSummary {
+    const priceIn = Number.isFinite(options?.priceInputPerM) ? Math.max(0, Number(options!.priceInputPerM)) : 2;
+    const priceOut = Number.isFinite(options?.priceOutputPerM) ? Math.max(0, Number(options!.priceOutputPerM)) : 3;
+    const priceCache = Number.isFinite(options?.priceCachePerM) ? Math.max(0, Number(options!.priceCachePerM)) : 0.2;
+
+    const where: string[] = [];
+    const params: any[] = [];
+    if (options?.startMs != null && Number.isFinite(options.startMs)) {
+      where.push('started_at >= ?');
+      params.push(Math.floor(options.startMs));
+    }
+    if (options?.endMs != null && Number.isFinite(options.endMs)) {
+      where.push('started_at <= ?');
+      params.push(Math.floor(options.endMs));
+    }
+    if (options?.channel && options.channel.trim()) {
+      where.push('channel = ?');
+      params.push(options.channel.trim());
+    }
+    if (options?.conversationId && options.conversationId.trim()) {
+      where.push('conversation_id = ?');
+      params.push(options.conversationId.trim());
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM agent_runs ${whereSql} ORDER BY started_at DESC`)
+      .all(...params);
+
+    const calcCost = (tIn: number, tOut: number, tCache: number): number => {
+      const cached = Math.min(Math.max(0, tCache), Math.max(0, tIn));
+      const nonCached = Math.max(0, tIn - cached);
+      return (nonCached * priceIn + cached * priceCache + Math.max(0, tOut) * priceOut) / 1_000_000;
+    };
+
+    const percentile = (sorted: number[], p: number): number => {
+      if (sorted.length === 0) return 0;
+      const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+      return Math.round(sorted[idx]);
+    };
+
+    const formatLocalDate = (ms: number): string => {
+      const d = new Date(ms);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      return `${y}-${m}-${day}`;
+    };
+
+    const isFailed = (status: string): boolean =>
+      status === 'failed' || status === 'aborted_conflict' || status === 'expired' || status === 'rejected';
+
+    let completedRuns = 0;
+    let failedRuns = 0;
+    let waitingApprovalRuns = 0;
+    let tokensIn = 0;
+    let tokensOut = 0;
+    let cacheTokens = 0;
+    const latencies: number[] = [];
+
+    const dailyMap = new Map<string, MonitorDailyBucket>();
+    const channelMap = new Map<string, MonitorChannelStat>();
+    const convMap = new Map<string, { stat: MonitorConversationStat; latSum: number; latCnt: number }>();
+
+    const recentRuns: MonitorSummary['recentRuns'] = [];
+
+    for (const r of rows) {
+      const status = String(r.status || '');
+      const ch = String(r.channel || 'local-webui');
+      const convId = String(r.conversation_id || '');
+      const tIn = Math.max(0, Number(r.tokens_in || 0));
+      const tOut = Math.max(0, Number(r.tokens_out || 0));
+      const tCache = Math.max(0, Number(r.cache_tokens || 0));
+      const startedAt = Number(r.started_at || 0);
+      const endedAt = r.ended_at != null ? Number(r.ended_at) : 0;
+      const durationMs = endedAt > startedAt ? endedAt - startedAt : 0;
+
+      tokensIn += tIn;
+      tokensOut += tOut;
+      cacheTokens += tCache;
+
+      const failed = isFailed(status);
+      if (status === 'completed') completedRuns += 1;
+      else if (status === 'awaiting_approval') waitingApprovalRuns += 1;
+      else if (failed) failedRuns += 1;
+
+      if (durationMs > 0) latencies.push(durationMs);
+
+      const dateKey = formatLocalDate(startedAt);
+      let dBucket = dailyMap.get(dateKey);
+      if (!dBucket) {
+        dBucket = {
+          date: dateKey,
+          totalRuns: 0,
+          completedRuns: 0,
+          failedRuns: 0,
+          tokensIn: 0,
+          tokensOut: 0,
+          cacheTokens: 0,
+          estimatedCostCny: 0,
+        };
+        dailyMap.set(dateKey, dBucket);
+      }
+      dBucket.totalRuns += 1;
+      if (status === 'completed') dBucket.completedRuns += 1;
+      else if (failed) dBucket.failedRuns += 1;
+      dBucket.tokensIn += tIn;
+      dBucket.tokensOut += tOut;
+      dBucket.cacheTokens += tCache;
+      dBucket.estimatedCostCny += calcCost(tIn, tOut, tCache);
+
+      let cStat = channelMap.get(ch);
+      if (!cStat) {
+        cStat = {
+          channel: ch,
+          totalRuns: 0,
+          completedRuns: 0,
+          failedRuns: 0,
+          tokensIn: 0,
+          tokensOut: 0,
+          cacheTokens: 0,
+          cacheHitRate: 0,
+        };
+        channelMap.set(ch, cStat);
+      }
+      cStat.totalRuns += 1;
+      if (status === 'completed') cStat.completedRuns += 1;
+      else if (failed) cStat.failedRuns += 1;
+      cStat.tokensIn += tIn;
+      cStat.tokensOut += tOut;
+      cStat.cacheTokens += tCache;
+
+      const convKey = `${ch}:${convId}`;
+      let convEntry = convMap.get(convKey);
+      if (!convEntry) {
+        convEntry = {
+          stat: {
+            channel: ch,
+            conversationId: convId,
+            totalRuns: 0,
+            completedRuns: 0,
+            failedRuns: 0,
+            tokensIn: 0,
+            tokensOut: 0,
+            cacheTokens: 0,
+            cacheHitRate: 0,
+            avgLatencyMs: 0,
+          },
+          latSum: 0,
+          latCnt: 0,
+        };
+        convMap.set(convKey, convEntry);
+      }
+      convEntry.stat.totalRuns += 1;
+      if (status === 'completed') convEntry.stat.completedRuns += 1;
+      else if (failed) convEntry.stat.failedRuns += 1;
+      convEntry.stat.tokensIn += tIn;
+      convEntry.stat.tokensOut += tOut;
+      convEntry.stat.cacheTokens += tCache;
+      if (durationMs > 0) {
+        convEntry.latSum += durationMs;
+        convEntry.latCnt += 1;
+      }
+
+      if (recentRuns.length < 30) {
+        recentRuns.push({
+          runId: String(r.run_id),
+          channel: ch,
+          conversationId: convId,
+          origin: String(r.origin || ''),
+          status,
+          tokensIn: tIn,
+          tokensOut: tOut,
+          cacheTokens: tCache,
+          durationMs,
+          error: r.error ? String(r.error) : undefined,
+          startedAt,
+        });
+      }
+    }
+
+    const totalRuns = rows.length;
+    latencies.sort((a, b) => a - b);
+    const avgLatencyMs = latencies.length > 0
+      ? Math.round(latencies.reduce((acc, v) => acc + v, 0) / latencies.length)
+      : 0;
+
+    const byChannel = Array.from(channelMap.values())
+      .map((s) => ({ ...s, cacheHitRate: s.tokensIn > 0 ? s.cacheTokens / s.tokensIn : 0 }))
+      .sort((a, b) => b.totalRuns - a.totalRuns);
+
+    const byConversation = Array.from(convMap.values())
+      .map((e) => ({
+        ...e.stat,
+        cacheHitRate: e.stat.tokensIn > 0 ? e.stat.cacheTokens / e.stat.tokensIn : 0,
+        avgLatencyMs: e.latCnt > 0 ? Math.round(e.latSum / e.latCnt) : 0,
+      }))
+      .sort((a, b) => b.totalRuns - a.totalRuns);
+
+    const daily = Array.from(dailyMap.values())
+      .sort((a, b) => a.date.localeCompare(b.date))
+      .map((d) => ({ ...d, estimatedCostCny: Number(d.estimatedCostCny.toFixed(6)) }));
+
+    const settledRuns = completedRuns + failedRuns;
+    return {
+      totalRuns,
+      completedRuns,
+      failedRuns,
+      waitingApprovalRuns,
+      successRate: settledRuns > 0 ? completedRuns / settledRuns : (totalRuns > 0 ? 1 : 0),
+      failRate: settledRuns > 0 ? failedRuns / settledRuns : 0,
+      tokensIn,
+      tokensOut,
+      cacheTokens,
+      cacheHitRate: tokensIn > 0 ? cacheTokens / tokensIn : 0,
+      estimatedCostCny: Number(calcCost(tokensIn, tokensOut, cacheTokens).toFixed(6)),
+      avgLatencyMs,
+      latencyP50Ms: percentile(latencies, 50),
+      latencyP95Ms: percentile(latencies, 95),
+      latencyP99Ms: percentile(latencies, 99),
+      daily,
+      byChannel,
+      byConversation,
+      recentRuns,
+    };
   }
 
   deleteMemory(id: number): boolean {

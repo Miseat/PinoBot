@@ -15,7 +15,9 @@ import type {
   CardActionEvent,
   ChannelAdapter,
   ChannelType,
+  GroupOverrideConfig,
   MemoryScopeKind,
+  SocialPolicyConfig,
   ToolOrigin,
 } from '../types';
 import { BurstCoordinator, type BurstConfig } from './burst-coordinator';
@@ -54,13 +56,14 @@ export class SocialCoordinator {
   private readonly adapters = new Map<ChannelType, ChannelAdapter>();
   private readonly getTools: () => AgentTool[];
   private personaPrompt?: string;
-  private readonly quoteMode: QuoteReplyMode;
-  private readonly burstConfig: BurstConfig;
-  private readonly proactiveInGroup: boolean;
+  private quoteMode: QuoteReplyMode;
+  private burstConfig: BurstConfig;
+  private proactiveInGroup: boolean;
   private readonly shouldProactivelyRespond: (record: SocialChatRecord, history: SocialChatRecord[]) => boolean;
   private readonly maxHistory: number;
   private readonly now: () => number;
-  private readonly ackHintText: string;
+  private ackHintText: string;
+  private groupOverrides: GroupOverrideConfig[] = [];
 
   readonly topicCache = new EphemeralTopicCache();
   readonly burst: BurstCoordinator<{ msg: CanonicalMessage; lockedUserId?: string; lockedUserName?: string; topicName?: string }>;
@@ -98,6 +101,43 @@ export class SocialCoordinator {
 
   setPersonaPrompt(prompt: string | undefined): void {
     this.personaPrompt = prompt;
+  }
+
+  updateSocialPolicy(policy: Partial<SocialPolicyConfig>): void {
+    if (typeof policy.proactiveInGroup === 'boolean') {
+      this.proactiveInGroup = policy.proactiveInGroup;
+    }
+    if (policy.quoteMode === 'smart' || policy.quoteMode === 'always' || policy.quoteMode === 'off') {
+      this.quoteMode = policy.quoteMode === 'off' ? 'never' : policy.quoteMode;
+    }
+    if (typeof policy.ackHintText === 'string' && policy.ackHintText.trim()) {
+      this.ackHintText = policy.ackHintText.trim();
+    }
+    const nextBurst: BurstConfig = { ...this.burstConfig };
+    if (Number.isFinite(policy.burstInitialMs)) {
+      nextBurst.initialWaitMs = Math.max(200, Math.floor(Number(policy.burstInitialMs)));
+    }
+    if (Number.isFinite(policy.burstMaxWaitMs)) {
+      nextBurst.maxTotalWaitMs = Math.max(500, Math.floor(Number(policy.burstMaxWaitMs)));
+    }
+    if (Number.isFinite(policy.burstMaxMessages)) {
+      nextBurst.maxBurstMessages = Math.max(1, Math.floor(Number(policy.burstMaxMessages)));
+    }
+    if (Number.isFinite(policy.lockMaxDurationMs)) {
+      nextBurst.lockMaxDurationMs = Math.max(1000, Math.floor(Number(policy.lockMaxDurationMs)));
+    }
+    this.burstConfig = nextBurst;
+  }
+
+  setGroupOverrides(overrides: GroupOverrideConfig[]): void {
+    this.groupOverrides = Array.isArray(overrides) ? overrides.map((o) => ({ ...o })) : [];
+  }
+
+  private findGroupOverride(channel: ChannelType, conversationId: string): GroupOverrideConfig | undefined {
+    const exactKey = `${channel}:${conversationId}`;
+    return this.groupOverrides.find((o) => `${o.channel}:${o.conversationId}` === exactKey)
+      || this.groupOverrides.find((o) => o.channel === channel && o.conversationId === conversationId)
+      || this.groupOverrides.find((o) => o.conversationId === conversationId);
   }
 
   getHistory(channel: ChannelType, conversationId: string): SocialChatRecord[] {
@@ -183,10 +223,27 @@ export class SocialCoordinator {
       return this.dispatchRun({ msg, record, history, matchedMemories });
     }
 
+    // 群聊分群覆盖规则检查（禁言/停用群直接忽略）
+    const groupOverride = msg.conversationKind === 'group'
+      ? this.findGroupOverride(msg.channel, msg.conversationId)
+      : undefined;
+    if (groupOverride && groupOverride.enabled === false) {
+      return null;
+    }
+    const effectiveProactive = groupOverride?.proactiveInGroup !== undefined
+      ? groupOverride.proactiveInGroup
+      : this.proactiveInGroup;
+
     // 群聊 @机器人：立即取消 pending 攒批并即时快回
     if (msg.mentionsBot) {
       this.burst.cancel(convKey, 'mentioned');
-      return this.dispatchRun({ msg, record, history, matchedMemories });
+      return this.dispatchRun({
+        msg,
+        record,
+        history,
+        matchedMemories,
+        personaOverride: groupOverride?.personaOverride,
+      });
     }
 
     // 若当前已有 pending 攒批，判定是否续期或平滑改锁
@@ -218,7 +275,7 @@ export class SocialCoordinator {
     }
 
     // 群聊主动接话：进入前置多句攒批
-    if (this.proactiveInGroup && this.shouldProactivelyRespond(record, history)) {
+    if (effectiveProactive && this.shouldProactivelyRespond(record, history)) {
       const target = selectBurstTarget({
         records: history,
         triggerRecord: record,
@@ -255,6 +312,7 @@ export class SocialCoordinator {
             lockedUserName: payload.lockedUserName || undefined,
             topicName: payload.topicName,
             matchedMemories,
+            personaOverride: groupOverride?.personaOverride,
           });
         },
       );
@@ -298,6 +356,7 @@ export class SocialCoordinator {
     lockedUserName?: string;
     topicName?: string;
     matchedMemories?: ReturnType<MemoryLearner['retrieve']>;
+    personaOverride?: string;
   }): Promise<AgentRunOutcome> {
     const { msg, record, history } = input;
     const convKey = `${msg.channel}:${msg.conversationId}`;
@@ -306,7 +365,10 @@ export class SocialCoordinator {
       : (msg.sender.role === 'owner' ? 'owner-direct' : 'local-webui');
 
     const adapter = this.adapters.get(msg.channel);
-    const systemPrompt = PromptAssembler.buildStaticSystemPrompt(this.personaPrompt);
+    const activePersona = (input.personaOverride && input.personaOverride.trim())
+      ? input.personaOverride.trim()
+      : this.personaPrompt;
+    const systemPrompt = PromptAssembler.buildStaticSystemPrompt(activePersona);
     const assembled = PromptAssembler.assembleUserPrompt({
       nowMs: this.now(),
       conversationKind: msg.conversationKind,

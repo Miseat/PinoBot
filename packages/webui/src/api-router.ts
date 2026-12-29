@@ -10,9 +10,12 @@ import type { ChannelManager } from '@pinobot/adapters';
 import {
   ChatProvider,
   PinoAgentRuntime,
+  type ChannelType,
   type LlmCaller,
   type MemoryScopeKind,
+  type MonitorQueryOptions,
   type PinoSqliteStore,
+  type SocialCoordinator,
   type ToolOrigin,
   type TrashRestoreConflictStrategy,
 } from '@pinobot/core';
@@ -30,6 +33,7 @@ import {
 } from '@pinobot/tools';
 import type { PinoConfigStore } from './config-store';
 import { createDemoBuilderLlmCaller, createDemoLlmCaller } from './demo-llm';
+import { PinoLogBuffer, type LogLevel } from './log-buffer';
 import { renderWebUiHtml } from './ui-page';
 
 const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5MB（支持本地 .zip 插件包导入）
@@ -42,6 +46,8 @@ export interface WebUiServerOptions {
   pluginHost?: PluginHost;
   marketplace?: PluginMarketplaceClient;
   channelManager?: ChannelManager;
+  coordinator?: SocialCoordinator;
+  logBuffer?: PinoLogBuffer;
   llmOverride?: LlmCaller;
   builderLlmOverride?: LlmCaller;
 }
@@ -99,10 +105,12 @@ function extractToken(req: http.IncomingMessage): string {
 }
 
 export function createWebUiServer(options: WebUiServerOptions): http.Server {
-  const { store, sandbox, configStore, pluginHost, marketplace, channelManager } = options;
-  const version = options.version || '0.4.0';
+  const { store, sandbox, configStore, pluginHost, marketplace, channelManager, coordinator } = options;
+  const logBuffer = options.logBuffer || new PinoLogBuffer(1000);
+  const version = options.version || '0.5.0';
   const demoLlm = createDemoLlmCaller(() => store.listGrants()[0]?.realPath ?? null);
   const demoBuilderLlm = createDemoBuilderLlmCaller();
+  logBuffer.info('webui', `PinoBot WebUI v${version} 初始化完成`);
 
   const buildTools = () => [
     ...createFileSandboxTools(sandbox),
@@ -152,10 +160,56 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
   const applyChannelConfig = async () => {
     if (!channelManager) return [];
     const ch = configStore.getInternalConfig().channels;
-    return channelManager.applyConfig({
+    const statuses = await channelManager.applyConfig({
       dingtalk: ch.dingtalk,
       feishu: ch.feishu,
+      qqOneBot: ch.qqOneBot,
     });
+    logBuffer.info('channels', `通道重连完成: ${statuses.map((s) => `${s.channel}=${s.status}`).join(', ')}`);
+    return statuses;
+  };
+
+  const getChannelStatuses = () => {
+    const ch = configStore.getPublicConfig().channels;
+    return channelManager
+      ? channelManager.getStatuses()
+      : [
+          { channel: 'dingtalk', enabled: ch.dingtalk.enabled, configured: Boolean(ch.dingtalk.clientId && ch.dingtalk.hasClientSecret), status: 'disconnected', lastError: '' },
+          { channel: 'feishu', enabled: ch.feishu.enabled, configured: Boolean(ch.feishu.appId && ch.feishu.hasAppSecret), status: 'disconnected', lastError: '' },
+          { channel: 'qq-onebot', enabled: ch.qqOneBot.enabled, configured: Boolean(ch.qqOneBot.wsUrl), status: 'disconnected', lastError: '' },
+        ];
+  };
+
+  const parseMonitorQuery = (urlObj: URL): MonitorQueryOptions => {
+    const cfg = configStore.getInternalConfig().llm;
+    const daysParam = urlObj.searchParams.get('days');
+    const startParam = urlObj.searchParams.get('startDate');
+    const endParam = urlObj.searchParams.get('endDate');
+    let startMs: number | undefined;
+    let endMs: number | undefined;
+
+    if (startParam) {
+      const parsed = Date.parse(`${startParam}T00:00:00`);
+      if (Number.isFinite(parsed)) startMs = parsed;
+    } else if (daysParam && Number(daysParam) > 0) {
+      const d = Math.max(1, Math.min(365, Math.floor(Number(daysParam))));
+      const now = new Date();
+      now.setHours(0, 0, 0, 0);
+      startMs = now.getTime() - (d - 1) * 86_400_000;
+    }
+    if (endParam) {
+      const parsed = Date.parse(`${endParam}T23:59:59.999`);
+      if (Number.isFinite(parsed)) endMs = parsed;
+    }
+    return {
+      startMs,
+      endMs,
+      channel: urlObj.searchParams.get('channel') || undefined,
+      conversationId: urlObj.searchParams.get('conversationId') || undefined,
+      priceInputPerM: cfg.priceInputPerM,
+      priceOutputPerM: cfg.priceOutputPerM,
+      priceCachePerM: cfg.priceCachePerM,
+    };
   };
 
   return http.createServer(async (req, res) => {
@@ -224,22 +278,101 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
             llm: body?.llm,
             security: body?.security,
             channels: body?.channels,
+            social: body?.social,
+            groupOverrides: body?.groupOverrides,
           });
+          if (coordinator) {
+            const internal = configStore.getInternalConfig();
+            coordinator.setPersonaPrompt(internal.llm.systemPrompt);
+            coordinator.updateSocialPolicy(internal.social);
+            coordinator.setGroupOverrides(internal.groupOverrides);
+          }
+          logBuffer.info('config', '配置已保存并热同步至运行时');
           sendJson(res, 200, { ok: true, config: updated });
+          return;
+        }
+      }
+
+      // 2.5 分群独立配置接口
+      if (pathname === '/api/groups/overrides') {
+        if (method === 'GET') {
+          sendJson(res, 200, { ok: true, overrides: configStore.getPublicConfig().groupOverrides });
+          return;
+        }
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          const list = Array.isArray(body?.overrides) ? body.overrides : [];
+          const updated = configStore.update({ groupOverrides: list });
+          coordinator?.setGroupOverrides(configStore.getInternalConfig().groupOverrides);
+          logBuffer.info('groups', `分群覆盖规则已更新（共 ${updated.groupOverrides.length} 条）`);
+          sendJson(res, 200, { ok: true, overrides: updated.groupOverrides });
+          return;
+        }
+      }
+
+      // 2.6 监控统计与导出
+      if (pathname === '/api/monitor/summary' && method === 'GET') {
+        const query = parseMonitorQuery(urlObj);
+        const summary = store.getMonitorSummary(query);
+        sendJson(res, 200, {
+          ok: true,
+          summary,
+          channels: getChannelStatuses(),
+          pendingTicketCount: store.listTickets('pending').length,
+          pluginCount: pluginHost ? pluginHost.listPlugins().length : 0,
+        });
+        return;
+      }
+      if (pathname === '/api/monitor/export' && method === 'GET') {
+        const query = parseMonitorQuery(urlObj);
+        const summary = store.getMonitorSummary(query);
+        const format = (urlObj.searchParams.get('format') || 'json').toLowerCase();
+        if (format === 'csv') {
+          const header = 'date,totalRuns,completedRuns,failedRuns,tokensIn,tokensOut,cacheTokens,estimatedCostCny';
+          const lines = summary.daily.map((d) =>
+            `${d.date},${d.totalRuns},${d.completedRuns},${d.failedRuns},${d.tokensIn},${d.tokensOut},${d.cacheTokens},${d.estimatedCostCny}`,
+          );
+          const csv = [header, ...lines].join('\n');
+          res.writeHead(200, {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="pinobot-monitor.csv"',
+          });
+          res.end(csv);
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="pinobot-monitor.json"',
+        });
+        res.end(JSON.stringify(summary, null, 2));
+        return;
+      }
+
+      // 2.7 实时日志接口
+      if (pathname === '/api/logs') {
+        if (method === 'GET') {
+          const rawLevel = (urlObj.searchParams.get('level') || 'all').toLowerCase();
+          const level: LogLevel | 'all' = rawLevel === 'info' || rawLevel === 'warn' || rawLevel === 'error' ? rawLevel : 'all';
+          const keyword = urlObj.searchParams.get('q') || '';
+          const limit = Number(urlObj.searchParams.get('limit') || 200);
+          sendJson(res, 200, {
+            ok: true,
+            logs: logBuffer.query({ level, keyword, limit }),
+            total: logBuffer.size(),
+          });
+          return;
+        }
+        if (method === 'DELETE') {
+          logBuffer.clear();
+          logBuffer.info('logs', '日志缓冲已清空');
+          sendJson(res, 200, { ok: true });
           return;
         }
       }
 
       // 3. 通道状态与热重连
       if (pathname === '/api/channels/status' && method === 'GET') {
-        const ch = configStore.getPublicConfig().channels;
-        const statuses = channelManager
-          ? channelManager.getStatuses()
-          : [
-              { channel: 'dingtalk', enabled: ch.dingtalk.enabled, configured: Boolean(ch.dingtalk.clientId && ch.dingtalk.hasClientSecret), status: 'disconnected', lastError: '' },
-              { channel: 'feishu', enabled: ch.feishu.enabled, configured: Boolean(ch.feishu.appId && ch.feishu.hasAppSecret), status: 'disconnected', lastError: '' },
-            ];
-        sendJson(res, 200, { ok: true, channels: statuses });
+        sendJson(res, 200, { ok: true, channels: getChannelStatuses() });
         return;
       }
       if (pathname === '/api/channels/reconnect' && method === 'POST') {
@@ -248,9 +381,15 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
         return;
       }
 
-      // 4. 长期记忆管理
+      // 4. 长期记忆管理（支持筛选、关键词搜索与分页）
       if (pathname === '/api/memories' && method === 'GET') {
-        sendJson(res, 200, { ok: true, memories: store.listMemories({ limit: 200 }) });
+        const scopeKind = urlObj.searchParams.get('scopeKind') || undefined;
+        const query = urlObj.searchParams.get('q') || undefined;
+        const limit = Math.max(1, Math.min(200, Number(urlObj.searchParams.get('limit') || 100)));
+        const offset = Math.max(0, Number(urlObj.searchParams.get('offset') || 0));
+        const memories = store.listMemories({ scopeKind, query, limit, offset });
+        const total = store.countMemories({ scopeKind, query });
+        sendJson(res, 200, { ok: true, memories, total });
         return;
       }
       if (pathname === '/api/memories' && method === 'POST') {
@@ -319,12 +458,17 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
         }
         const originRaw = String(body?.origin || 'local-webui');
         const origin: ToolOrigin = originRaw === 'owner-direct' || originRaw === 'group' ? originRaw : 'local-webui';
+        const rawChannel = String(body?.channel || '');
+        const channel: ChannelType =
+          rawChannel === 'dingtalk' || rawChannel === 'feishu' || rawChannel === 'qq-onebot' || rawChannel === 'local-webui'
+            ? rawChannel
+            : (origin === 'local-webui' ? 'local-webui' : 'dingtalk');
         const cfg = configStore.getInternalConfig().llm;
         const runtime = makeRuntime();
         const outcome = await runtime.startRun({
           origin,
-          channel: origin === 'local-webui' ? 'local-webui' : 'dingtalk',
-          conversationId: String(body?.conversationId || `webui_${origin}`),
+          channel,
+          conversationId: String(body?.conversationId || `webui_${channel}_${origin}`),
           sender: {
             id: origin === 'group' ? 'group_member' : 'owner_local',
             displayName: origin === 'group' ? '群友(模拟)' : '主人',
@@ -334,6 +478,7 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
           user: text,
           approverId: 'owner_local',
         });
+        logBuffer.info('chat', `[${channel}/${origin}] run=${outcome.runId} status=${outcome.status}`);
         sendJson(res, 200, {
           ok: true,
           ...outcome,
@@ -531,7 +676,9 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
 
       sendJson(res, 404, { ok: false, error: `未知接口：${method} ${pathname}` });
     } catch (err: any) {
-      sendJson(res, 400, { ok: false, error: String(err?.message || err || '请求处理失败') });
+      const msg = String(err?.message || err || '请求处理失败');
+      logBuffer.error('api', `${method} ${pathname} -> ${msg}`);
+      sendJson(res, 400, { ok: false, error: msg });
     }
   });
 }

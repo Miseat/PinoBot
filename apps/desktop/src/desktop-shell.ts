@@ -15,7 +15,7 @@ import { ChannelManager } from '@pinobot/adapters';
 import { ChatProvider, PinoAgentRuntime, PinoSqliteStore, SocialCoordinator } from '@pinobot/core';
 import { PluginHost, PluginMarketplaceClient } from '@pinobot/plugin-host';
 import { LocalFileSandbox, createFileSandboxTools, createReadWebpageTool, createWebSearchTool } from '@pinobot/tools';
-import { PinoConfigStore, createDemoLlmCaller, createWebUiServer } from '@pinobot/webui';
+import { PinoConfigStore, PinoLogBuffer, createDemoLlmCaller, createWebUiServer } from '@pinobot/webui';
 
 export interface DesktopWindowLike {
   loadURL(url: string): Promise<void> | void;
@@ -92,7 +92,7 @@ export class PinoDesktopController {
     preloadPath?: string;
   }) {
     this.bindings = options.bindings;
-    this.version = options.version || '0.4.0';
+    this.version = options.version || '0.5.0';
     this.registryLocation = options.registryLocation || path.resolve(__dirname, '..', '..', '..', 'marketplace-sample', 'registry.json');
     this.preloadPath = options.preloadPath || path.join(__dirname, 'preload.js');
   }
@@ -149,12 +149,20 @@ export class PinoDesktopController {
         await coordinator.sendAckIfSlow(info.runId, info.channel, info.conversationId);
       },
     });
+    const initCfg = configStore.getInternalConfig();
+    const logBuffer = new PinoLogBuffer(1000);
     coordinator = new SocialCoordinator({
       store,
       runtime,
       getTools: getAllTools,
-      personaPrompt: configStore.getInternalConfig().llm.systemPrompt,
+      personaPrompt: initCfg.llm.systemPrompt,
+      proactiveInGroup: initCfg.social.proactiveInGroup
+        || initCfg.channels.dingtalk.proactiveInGroup
+        || initCfg.channels.feishu.proactiveInGroup
+        || initCfg.channels.qqOneBot.proactiveInGroup,
     });
+    coordinator.updateSocialPolicy(initCfg.social);
+    coordinator.setGroupOverrides(initCfg.groupOverrides);
     const channelManager = new ChannelManager(coordinator);
     const server = createWebUiServer({
       store,
@@ -163,12 +171,19 @@ export class PinoDesktopController {
       pluginHost,
       marketplace,
       channelManager,
+      coordinator,
+      logBuffer,
       version: this.version,
     });
 
     await pluginHost.loadAll();
     const chCfg = configStore.getInternalConfig().channels;
-    await channelManager.applyConfig({ dingtalk: chCfg.dingtalk, feishu: chCfg.feishu });
+    await channelManager.applyConfig({
+      dingtalk: chCfg.dingtalk,
+      feishu: chCfg.feishu,
+      qqOneBot: chCfg.qqOneBot,
+    });
+    logBuffer.info('desktop', `PinoBot 桌面壳 v${this.version} 启动完成`);
 
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const addr = server.address();

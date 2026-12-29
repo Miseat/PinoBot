@@ -324,3 +324,68 @@ test('SocialCoordinator: 终结型 send_message 拆句单轮收口 + Ack-first �
   coordinator.dispose();
   store.close();
 });
+
+test('SocialCoordinator 分群覆盖与 PinoSqliteStore 监控聚合', async () => {
+  const store = new PinoSqliteStore(':memory:');
+  const capturedSystems = [];
+  const runtime = new PinoAgentRuntime({
+    store,
+    tools: [],
+    llm: async (req) => {
+      capturedSystems.push(req.system);
+      return { ok: true, text: 'ok' };
+    },
+  });
+  const coordinator = new SocialCoordinator({
+    store,
+    runtime,
+    personaPrompt: '全局默认人设',
+    proactiveInGroup: false,
+  });
+  coordinator.setGroupOverrides([
+    { channel: 'qq-onebot', conversationId: 'group:muted', enabled: false },
+    { channel: 'qq-onebot', conversationId: 'group:vip', enabled: true, personaOverride: 'VIP群专属简洁语气' },
+  ]);
+
+  // 静音群直接忽略
+  const mutedRes = await coordinator.ingest({
+    channel: 'qq-onebot',
+    conversationId: 'group:muted',
+    conversationKind: 'group',
+    messageId: 'm_muted',
+    sender: { id: 'u1', displayName: 'A', role: 'member' },
+    text: '在吗',
+    attachments: [],
+    mentionsBot: true,
+    mentionedUserIds: ['bot'],
+    timestamp: Date.now(),
+  });
+  assert.equal(mutedRes, null);
+
+  // VIP 群使用专属人设覆盖
+  const vipRes = await coordinator.ingest({
+    channel: 'qq-onebot',
+    conversationId: 'group:vip',
+    conversationKind: 'group',
+    messageId: 'm_vip',
+    sender: { id: 'u1', displayName: 'A', role: 'member' },
+    text: '汇报一下',
+    attachments: [],
+    mentionsBot: true,
+    mentionedUserIds: ['bot'],
+    timestamp: Date.now(),
+  });
+  assert.equal(vipRes.status, 'completed');
+  assert.ok(capturedSystems[0].includes('VIP群专属简洁语气'));
+
+  // 监控聚合 + 记忆搜索
+  store.upsertMemory({ scopeKind: 'group', scopeId: 'group:vip', category: 'rule', content: 'VIP群周五发周报' });
+  assert.equal(store.countMemories({ query: '周报' }), 1);
+  const summary = store.getMonitorSummary();
+  assert.equal(summary.totalRuns, 1);
+  assert.equal(summary.completedRuns, 1);
+  assert.equal(summary.byChannel[0].channel, 'qq-onebot');
+
+  coordinator.dispose();
+  store.close();
+});
