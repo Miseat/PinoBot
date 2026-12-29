@@ -1,9 +1,12 @@
 {
   "name": "@pinobot/server",
-  "version": "0.4.0",
-  "description": "PinoBot 本地 / Linux 无头服务端入口（集成核心运行时、文件沙箱、钉钉/飞书通道、worker_threads 插件宿主、工坊与静态市场）",
+  "version": "0.1.0",
+  "description": "PinoBot 本地 / Linux 无头服务端入口（集成核心运行时、文件沙箱、QQ/钉钉/飞书通道、worker_threads 插件宿主、工坊与静态市场）",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "bin": {
+    "pinobot": "dist/cli.js"
+  },
   "license": "MIT",
   "dependencies": {
     "@pinobot/core": "workspace:*",

@@ -75,6 +75,8 @@ export {
 } from './social/reply-target';
 export {
   createTerminalSendMessageTool,
+  isPassReply,
+  PASS_REPLY_RE,
   PromptAssembler,
   STATIC_CORE_SYSTEM_RULES,
   type AssembleUserPromptInput,
@@ -86,8 +88,10 @@ export {
   type SocialCoordinatorOptions,
 } from './social/social-coordinator';
 export {
+  createGroupModerationTools,
   DEFAULT_MODERATION_POLICY,
   GroupModerationEngine,
+  type GroupModerationToolsOptions,
   type ModerationDecision,
 } from './social/group-moderation';
 export {

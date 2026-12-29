@@ -23,13 +23,13 @@ import type {
   ToolOrigin,
 } from '../types';
 import { BurstCoordinator, type BurstConfig } from './burst-coordinator';
-import type { GroupModerationEngine } from './group-moderation';
+import { createGroupModerationTools, type GroupModerationEngine } from './group-moderation';
 import type { MemePickerService } from './meme-picker';
 import { createMemoryTools, MemoryLearner } from './memory-matcher';
-import { createTerminalSendMessageTool, PromptAssembler, type SentMessageChunk } from './prompt-assembler';
+import { createTerminalSendMessageTool, isPassReply, PromptAssembler, type SentMessageChunk } from './prompt-assembler';
 import { decideQuoteTarget, parseReplyTarget, resolveReplyTarget, type QuoteReplyMode } from './reply-target';
-import { canonicalToSocialRecord, type SocialChatRecord } from './social-record';
-import { EphemeralTopicCache, selectBurstTarget } from './topic-cache';
+import { canonicalToSocialRecord, truncateText, type SocialChatRecord } from './social-record';
+import { EphemeralTopicCache, isTopicNoise, selectBurstTarget } from './topic-cache';
 
 export interface SocialCoordinatorOptions {
   store: PinoSqliteStore;
@@ -44,12 +44,35 @@ export interface SocialCoordinatorOptions {
   /** 主动接话判定回调（默认命中问句或同话题活跃发言时进入攒批） */
   shouldProactivelyRespond?: (record: SocialChatRecord, history: SocialChatRecord[]) => boolean;
   maxHistoryPerConversation?: number;
+  /** 多句连发条间停顿毫秒数（默认 650ms，设为 0 关闭） */
+  multiMessageDelayMs?: number;
+  sleepFn?: (ms: number) => Promise<void>;
+  /** @ 后追问跟随有效期（默认 120000ms = 2 分钟） */
+  followupWindowMs?: number;
+  /** 单次 @ 后最多连续追问轮数（默认 3） */
+  followupMaxTurns?: number;
+  /** 其他群友连续插话多少条后自动结束跟随（默认 3） */
+  followupMaxIntervening?: number;
+  /** 追问窗口短静默攒批时长（默认 2000ms；设为 0 时立即送审） */
+  followupBurstWaitMs?: number;
+  /** 群聊主动旁听冷却时长（默认 30000ms；设为 0 关闭） */
+  proactiveCooldownMs?: number;
   now?: () => number;
   setTimeoutFn?: (fn: () => void, ms: number) => any;
   clearTimeoutFn?: (handle: any) => void;
   ackHintText?: string;
   moderation?: GroupModerationEngine;
   memePicker?: MemePickerService;
+}
+
+interface FollowupSession {
+  userId: string;
+  userName: string;
+  topicSummary: string;
+  startedAt: number;
+  expiresAt: number;
+  remainingTurns: number;
+  interveningCount: number;
 }
 
 const DEFAULT_QUESTION_TRIGGER_RE = /[?？]|怎么|为啥|为什么|推荐|帮忙|有人吗|怎么办|请问/;
@@ -67,6 +90,13 @@ export class SocialCoordinator {
   private proactiveInGroup: boolean;
   private readonly shouldProactivelyRespond: (record: SocialChatRecord, history: SocialChatRecord[]) => boolean;
   private readonly maxHistory: number;
+  private readonly multiMessageDelayMs: number;
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly followupWindowMs: number;
+  private readonly followupMaxTurns: number;
+  private readonly followupMaxIntervening: number;
+  private readonly followupBurstWaitMs: number;
+  private readonly proactiveCooldownMs: number;
   private readonly now: () => number;
   private ackHintText: string;
   private groupOverrides: GroupOverrideConfig[] = [];
@@ -77,6 +107,11 @@ export class SocialCoordinator {
   readonly burst: BurstCoordinator<{ msg: CanonicalMessage; lockedUserId?: string; lockedUserName?: string; topicName?: string }>;
   readonly memoryLearner: MemoryLearner;
   private readonly histories = new Map<string, SocialChatRecord[]>();
+  private readonly knownAdmins = new Map<string, Set<string>>();
+  private readonly knownOwners = new Map<string, Set<string>>();
+  private readonly followups = new Map<string, FollowupSession>();
+  private readonly botSentMessageIds = new Map<string, string[]>();
+  private readonly lastProactiveAt = new Map<string, number>();
   private readonly ackedRuns = new Set<string>();
 
   constructor(options: SocialCoordinatorOptions) {
@@ -90,6 +125,16 @@ export class SocialCoordinator {
     this.shouldProactivelyRespond = options.shouldProactivelyRespond
       || ((rec) => DEFAULT_QUESTION_TRIGGER_RE.test(rec.text || ''));
     this.maxHistory = Math.max(10, options.maxHistoryPerConversation ?? 40);
+    this.multiMessageDelayMs = Math.max(0, options.multiMessageDelayMs ?? 650);
+    this.sleepFn = options.sleepFn || ((ms) => new Promise((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+    }));
+    this.followupWindowMs = Math.max(10_000, options.followupWindowMs ?? 120_000);
+    this.followupMaxTurns = Math.max(1, Math.floor(options.followupMaxTurns ?? 3));
+    this.followupMaxIntervening = Math.max(1, Math.floor(options.followupMaxIntervening ?? 3));
+    this.followupBurstWaitMs = Math.max(0, Math.floor(options.followupBurstWaitMs ?? 2000));
+    this.proactiveCooldownMs = Math.max(0, Math.floor(options.proactiveCooldownMs ?? 30_000));
     this.now = options.now || (() => Date.now());
     this.ackHintText = options.ackHintText || '稍等，我翻下资料核对一眼~';
     this.moderation = options.moderation;
@@ -154,6 +199,43 @@ export class SocialCoordinator {
     return [...(this.histories.get(`${channel}:${conversationId}`) || [])];
   }
 
+  hasFollowup(channel: ChannelType, conversationId: string): boolean {
+    return Boolean(this.getActiveFollowup(`${channel}:${conversationId}`));
+  }
+
+  private recordBotMessageId(convKey: string, messageId?: string): void {
+    const mid = String(messageId || '').trim();
+    if (!mid) return;
+    let list = this.botSentMessageIds.get(convKey);
+    if (!list) {
+      list = [];
+      this.botSentMessageIds.set(convKey, list);
+    }
+    if (!list.includes(mid)) {
+      list.push(mid);
+      if (list.length > 30) {
+        list.splice(0, list.length - 30);
+      }
+    }
+  }
+
+  private isBotMessageId(convKey: string, messageId?: string): boolean {
+    const mid = String(messageId || '').trim();
+    if (!mid) return false;
+    const list = this.botSentMessageIds.get(convKey);
+    return Boolean(list && list.includes(mid));
+  }
+
+  private getActiveFollowup(convKey: string): FollowupSession | null {
+    const session = this.followups.get(convKey);
+    if (!session) return null;
+    if (this.now() > session.expiresAt || session.remainingTurns <= 0) {
+      this.followups.delete(convKey);
+      return null;
+    }
+    return session;
+  }
+
   private pushHistory(convKey: string, rec: SocialChatRecord): SocialChatRecord[] {
     let list = this.histories.get(convKey);
     if (!list) {
@@ -209,6 +291,15 @@ export class SocialCoordinator {
   async ingest(msg: CanonicalMessage): Promise<AgentRunOutcome | null> {
     if (msg.sender.isBot) return null;
     const convKey = `${msg.channel}:${msg.conversationId}`;
+    if (msg.sender.role === 'owner') {
+      let s = this.knownOwners.get(msg.channel);
+      if (!s) { s = new Set(); this.knownOwners.set(msg.channel, s); }
+      s.add(msg.sender.id);
+    } else if (msg.conversationKind === 'group' && msg.sender.role === 'admin') {
+      let s = this.knownAdmins.get(convKey);
+      if (!s) { s = new Set(); this.knownAdmins.set(convKey, s); }
+      s.add(msg.sender.id);
+    }
     const record = canonicalToSocialRecord(msg);
     const history = this.pushHistory(convKey, record);
 
@@ -273,8 +364,10 @@ export class SocialCoordinator {
       ? groupOverride.proactiveInGroup
       : this.proactiveInGroup;
 
-    // 群聊 @机器人：立即取消 pending 攒批并即时快回
-    if (msg.mentionsBot) {
+    // 群聊 @机器人 或直接引用机器人消息：立即取消 pending 攒批并即时快回
+    const quotesBot = Boolean(msg.quote?.messageId && this.isBotMessageId(convKey, msg.quote.messageId));
+    const directlyAddressingBot = msg.mentionsBot || quotesBot;
+    if (directlyAddressingBot) {
       this.burst.cancel(convKey, 'mentioned');
       return this.dispatchRun({
         msg,
@@ -282,11 +375,103 @@ export class SocialCoordinator {
         history,
         matchedMemories,
         personaOverride: groupOverride?.personaOverride,
+        triggerMode: 'mention',
       });
     }
 
-    // 若当前已有 pending 攒批，判定是否续期或平滑改锁
     const recordTopicId = topicRes.slotId || this.topicCache.matchSlot(convKey, record, this.now())?.id || 'misc';
+
+    // @ 后智能追问跟随：先做本地 0 Token 换对象硬剪枝，再交大模型单次联合判定
+    const followup = this.getActiveFollowup(convKey);
+    if (followup) {
+      if (msg.sender.id === followup.userId) {
+        // 明确 @ 了别人，或引用了群里别人的消息 -> 立即退订跟随，0 Token
+        if (msg.mentionedUserIds.length > 0) {
+          this.followups.delete(convKey);
+          this.burst.cancel(convKey, 'followup-mentioned-other');
+          return null;
+        }
+        if (msg.quote?.messageId) {
+          this.followups.delete(convKey);
+          this.burst.cancel(convKey, 'followup-quoted-other');
+          return null;
+        }
+        // 纯水句/无附件噪声且无攒批 -> 跳过且不打断窗口
+        if (isTopicNoise(record) && msg.attachments.length === 0 && !this.burst.has(convKey)) {
+          return null;
+        }
+        // 已有攒批（例如追问短攒批）则并入
+        if (this.burst.has(convKey)) {
+          this.burst.onIncoming(convKey, {
+            record,
+            context: { msg },
+            recordTopicId,
+          });
+          return null;
+        }
+        if (this.followupBurstWaitMs <= 0) {
+          return this.dispatchRun({
+            msg,
+            record,
+            history,
+            matchedMemories,
+            personaOverride: groupOverride?.personaOverride,
+            triggerMode: 'followup',
+            followupTopic: followup.topicSummary,
+          });
+        }
+        const followupTopic = followup.topicSummary;
+        this.burst.start(
+          {
+            conversationKey: convKey,
+            context: {
+              msg,
+              lockedUserId: followup.userId,
+              lockedUserName: followup.userName,
+              topicName: followupTopic,
+            },
+            record,
+            traceId: `followup_${this.now()}`,
+            lockedUserId: followup.userId,
+            lockedUserName: followup.userName,
+            topicId: recordTopicId,
+            topicName: topicRes.slotName || '杂聊',
+            anchorTexts: [record.text].filter(Boolean),
+          },
+          {
+            initialWaitMs: this.followupBurstWaitMs,
+            minWaitMs: Math.min(1200, this.followupBurstWaitMs),
+            maxTotalWaitMs: Math.max(this.followupBurstWaitMs * 2, 5000),
+            maxBurstMessages: 4,
+          },
+          (payload) => {
+            const active = this.getActiveFollowup(convKey);
+            if (!active || active.userId !== payload.context.msg.sender.id) return;
+            const latestHistory = this.getHistory(msg.channel, msg.conversationId);
+            void this.dispatchRun({
+              msg: payload.context.msg,
+              record: payload.record,
+              history: latestHistory,
+              lockedUserId: active.userId,
+              lockedUserName: active.userName,
+              topicName: payload.topicName,
+              matchedMemories,
+              personaOverride: groupOverride?.personaOverride,
+              triggerMode: 'followup',
+              followupTopic: active.topicSummary,
+            });
+          },
+        );
+        return null;
+      }
+      // 其他群友发言：累计插话次数，达阈值自动过期退订
+      followup.interveningCount += 1;
+      if (followup.interveningCount >= this.followupMaxIntervening) {
+        this.followups.delete(convKey);
+      }
+    }
+
+    // 若当前已有 pending 攒批，判定是否续期或平滑改锁
     if (this.burst.has(convKey)) {
       this.burst.onIncoming(convKey, {
         record,
@@ -313,8 +498,12 @@ export class SocialCoordinator {
       return null;
     }
 
-    // 群聊主动接话：进入前置多句攒批
+    // 群聊主动接话：进入前置多句攒批（受群级冷却保护）
     if (effectiveProactive && this.shouldProactivelyRespond(record, history)) {
+      const lastPro = this.lastProactiveAt.get(convKey) || 0;
+      if (this.proactiveCooldownMs > 0 && lastPro > 0 && (this.now() - lastPro) < this.proactiveCooldownMs) {
+        return null;
+      }
       const target = selectBurstTarget({
         records: history,
         triggerRecord: record,
@@ -352,6 +541,7 @@ export class SocialCoordinator {
             topicName: payload.topicName,
             matchedMemories,
             personaOverride: groupOverride?.personaOverride,
+            triggerMode: 'proactive',
           });
         },
       );
@@ -396,12 +586,17 @@ export class SocialCoordinator {
     topicName?: string;
     matchedMemories?: ReturnType<MemoryLearner['retrieve']>;
     personaOverride?: string;
+    triggerMode?: 'mention' | 'followup' | 'proactive' | 'direct';
+    followupTopic?: string;
   }): Promise<AgentRunOutcome> {
     const { msg, record, history } = input;
     const convKey = `${msg.channel}:${msg.conversationId}`;
+    const triggerMode = input.triggerMode || (msg.conversationKind === 'direct' ? 'direct' : 'mention');
     const origin: ToolOrigin = msg.conversationKind === 'group'
       ? 'group'
-      : (msg.sender.role === 'owner' ? 'owner-direct' : 'local-webui');
+      : (msg.channel === 'local-webui'
+          ? 'local-webui'
+          : (msg.sender.role === 'owner' ? 'owner-direct' : 'member-direct'));
 
     const adapter = this.adapters.get(msg.channel);
     const activePersona = (input.personaOverride && input.personaOverride.trim())
@@ -417,9 +612,12 @@ export class SocialCoordinator {
       memories: input.matchedMemories,
       history,
       current: record,
+      triggerMode,
+      followupTopic: input.followupTopic,
     });
 
     let sentViaTerminalTool = false;
+    let actuallySent = false;
     const sendTool = createTerminalSendMessageTool(async (chunk: SentMessageChunk) => {
       sentViaTerminalTool = true;
       if (!adapter) return;
@@ -434,16 +632,23 @@ export class SocialCoordinator {
         mention: msg.mentionsBot,
       });
       for (let i = 0; i < chunk.messages.length; i += 1) {
+        if (i > 0 && this.multiMessageDelayMs > 0) {
+          await this.sleepFn(this.multiMessageDelayMs);
+        }
         const text = chunk.messages[i];
-        await adapter.sendMessage({
+        const sendRes = await adapter.sendMessage({
           channel: msg.channel,
           conversationId: msg.conversationId,
           text,
           quoteMessageId: i === 0 && quote.shouldQuote ? quote.quoteId : undefined,
           noQuote: i > 0 || !quote.shouldQuote,
         });
+        if (sendRes?.ok) {
+          actuallySent = true;
+          this.recordBotMessageId(convKey, sendRes.messageId);
+        }
         this.pushHistory(convKey, {
-          id: `self-${this.now()}-${i}`,
+          id: sendRes?.messageId || `self-${this.now()}-${i}`,
           userId: 'pinobot',
           name: 'PinoBot',
           text,
@@ -456,10 +661,25 @@ export class SocialCoordinator {
     const memoryTools = createMemoryTools(this.store, (ctx) =>
       this.resolveMemoryScope(ctx.channel, ctx.origin === 'group' ? 'group' : 'direct', ctx.conversationId, ctx.senderId),
     );
-    const candidateTools = [...this.getTools(), ...memoryTools, sendTool];
+    const modTools = (
+      origin === 'group'
+      && msg.channel !== 'local-webui'
+      && adapter
+      && (msg.sender.role === 'owner' || msg.sender.role === 'admin')
+    )
+      ? createGroupModerationTools({
+          store: this.store,
+          adapter,
+          ownerIds: this.knownOwners.get(msg.channel),
+          knownAdminIds: this.knownAdmins.get(convKey),
+        })
+      : [];
+    const candidateTools = [...this.getTools(), ...memoryTools, ...modTools, sendTool];
     const selectedTools = PromptAssembler.selectToolsByIntent({
       text: record.text,
       origin,
+      senderRole: msg.sender.role,
+      channel: msg.channel,
       tools: candidateTools,
     });
 
@@ -471,8 +691,8 @@ export class SocialCoordinator {
       system: systemPrompt,
       user: assembled.userText,
       tools: selectedTools,
-      maxRounds: origin === 'group' ? 3 : 8,
-      deadlineMs: origin === 'group' ? 20_000 : 120_000,
+      maxRounds: origin === 'group' || origin === 'member-direct' ? 3 : 8,
+      deadlineMs: origin === 'group' || origin === 'member-direct' ? 20_000 : 120_000,
     });
 
     // 挂起待审批：自动向对应 IM 通道发送互动审批卡片
@@ -493,52 +713,90 @@ export class SocialCoordinator {
       return outcome;
     }
 
-    // 常规文本回复（未走终结型 send_message 工具时由协调器统一解析引用并发送）
-    if (!sentViaTerminalTool && outcome.replyText && adapter) {
+    // 常规文本回复（未走终结型 send_message 工具时由协调器统一解析引用并发送；识别 <pass/> 静默退订）
+    if (!sentViaTerminalTool && outcome.replyText && !isPassReply(outcome.replyText) && adapter) {
       const parsed = parseReplyTarget(outcome.replyText);
-      const resolved = resolveReplyTarget(assembled.indexMap, record, parsed.index);
-      const quote = decideQuoteTarget({
-        mode: this.quoteMode,
-        replyText: parsed.text,
-        records: history,
-        current: record,
-        explicitRecord: resolved.explicit && resolved.valid ? resolved.record : null,
-        lockedUserId: input.lockedUserId,
-        mention: msg.mentionsBot,
-      });
-      await adapter.sendMessage({
-        channel: msg.channel,
-        conversationId: msg.conversationId,
-        text: parsed.text,
-        quoteMessageId: quote.shouldQuote ? quote.quoteId : undefined,
-        noQuote: !quote.shouldQuote,
-      });
-      this.pushHistory(convKey, {
-        id: `self-${this.now()}`,
-        userId: 'pinobot',
-        name: 'PinoBot',
-        text: parsed.text,
-        at: this.now(),
-        self: true,
-      });
-
-      // 外部 IM 回复后按策略补发表情包（硬排除 local-webui）
-      if (this.memePicker && msg.channel !== 'local-webui' && adapter.capabilities.supportsImageSend) {
-        const gOv = msg.conversationKind === 'group' ? this.findGroupOverride(msg.channel, msg.conversationId) : undefined;
-        const pickedMeme = this.memePicker.pickForReply({
+      if (!isPassReply(parsed.text)) {
+        const resolved = resolveReplyTarget(assembled.indexMap, record, parsed.index);
+        const quote = decideQuoteTarget({
+          mode: this.quoteMode,
+          replyText: parsed.text,
+          records: history,
+          current: record,
+          explicitRecord: resolved.explicit && resolved.valid ? resolved.record : null,
+          lockedUserId: input.lockedUserId,
+          mention: msg.mentionsBot,
+        });
+        const sendRes = await adapter.sendMessage({
           channel: msg.channel,
           conversationId: msg.conversationId,
-          replyText: parsed.text,
-          memeEnabledOverride: gOv?.memeEnabled,
+          text: parsed.text,
+          quoteMessageId: quote.shouldQuote ? quote.quoteId : undefined,
+          noQuote: !quote.shouldQuote,
         });
-        if (pickedMeme) {
-          await adapter.sendMessage({
+        if (sendRes?.ok) {
+          actuallySent = true;
+          this.recordBotMessageId(convKey, sendRes.messageId);
+        }
+        this.pushHistory(convKey, {
+          id: sendRes?.messageId || `self-${this.now()}`,
+          userId: 'pinobot',
+          name: 'PinoBot',
+          text: parsed.text,
+          at: this.now(),
+          self: true,
+        });
+
+        // 外部 IM 回复后按策略补发表情包（硬排除 local-webui）
+        if (this.memePicker && msg.channel !== 'local-webui' && adapter.capabilities.supportsImageSend) {
+          const gOv = msg.conversationKind === 'group' ? this.findGroupOverride(msg.channel, msg.conversationId) : undefined;
+          const pickedMeme = this.memePicker.pickForReply({
             channel: msg.channel,
             conversationId: msg.conversationId,
-            text: '',
-            noQuote: true,
-            images: [{ localPath: pickedMeme.filePath, mimeType: pickedMeme.mimeType }],
+            replyText: parsed.text,
+            memeEnabledOverride: gOv?.memeEnabled,
           });
+          if (pickedMeme) {
+            await adapter.sendMessage({
+              channel: msg.channel,
+              conversationId: msg.conversationId,
+              text: '',
+              noQuote: true,
+              images: [{ localPath: pickedMeme.filePath, mimeType: pickedMeme.mimeType }],
+            });
+          }
+        }
+      }
+    }
+
+    // 维护智能追问跟随状态机与主动旁听冷却
+    if (msg.conversationKind === 'group') {
+      const now = this.now();
+      if (triggerMode === 'proactive') {
+        this.lastProactiveAt.set(convKey, now);
+      } else if (triggerMode === 'mention' && actuallySent) {
+        this.followups.set(convKey, {
+          userId: msg.sender.id,
+          userName: msg.sender.displayName,
+          topicSummary: truncateText(record.text, 40),
+          startedAt: now,
+          expiresAt: now + this.followupWindowMs,
+          remainingTurns: this.followupMaxTurns,
+          interveningCount: 0,
+        });
+      } else if (triggerMode === 'followup') {
+        if (!actuallySent) {
+          this.followups.delete(convKey);
+        } else {
+          const cur = this.followups.get(convKey);
+          if (cur && cur.userId === msg.sender.id) {
+            cur.remainingTurns -= 1;
+            cur.interveningCount = 0;
+            cur.expiresAt = now + this.followupWindowMs;
+            if (cur.remainingTurns <= 0) {
+              this.followups.delete(convKey);
+            }
+          }
         }
       }
     }
@@ -560,5 +818,8 @@ export class SocialCoordinator {
   dispose(): void {
     this.burst.dispose();
     this.topicCache.clear();
+    this.followups.clear();
+    this.botSentMessageIds.clear();
+    this.lastProactiveAt.clear();
   }
 }

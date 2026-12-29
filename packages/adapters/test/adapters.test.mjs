@@ -259,6 +259,7 @@ test('QqOneBotAdapter: 段数组/CQ码双解析、表情标记、群白名单、
   const store = new PinoSqliteStore(':memory:');
   let wsInstance = null;
   let connectedUrl = '';
+  let nextMsgId = 9001;
   const adapter = new QqOneBotAdapter({
     wsUrl: 'ws://127.0.0.1:3001',
     accessToken: 'qq_tok_secret_123',
@@ -268,6 +269,22 @@ test('QqOneBotAdapter: 段数组/CQ码双解析、表情标记、群白名单、
     wsFactory: (url) => {
       connectedUrl = url;
       wsInstance = createMockWebSocket();
+      const origSend = wsInstance.send.bind(wsInstance);
+      wsInstance.send = (data) => {
+        origSend(data);
+        const parsed = JSON.parse(data);
+        if (parsed.echo && (parsed.action === 'send_group_msg' || parsed.action === 'send_private_msg')) {
+          const mid = nextMsgId++;
+          queueMicrotask(() => {
+            wsInstance.emitMessage({
+              status: 'ok',
+              retcode: 0,
+              data: { message_id: mid },
+              echo: parsed.echo,
+            });
+          });
+        }
+      };
       return wsInstance;
     },
   });
@@ -317,8 +334,20 @@ test('QqOneBotAdapter: 段数组/CQ码双解析、表情标记、群白名单、
     raw_message: '[CQ:reply,id=501]帮我查一下&amp;对比',
   });
 
+  // 4b) 群临时私聊（带 group_id / sub_type=group / temp_source）绝不能误判为群聊
+  wsInstance.emitMessage({
+    post_type: 'message',
+    message_type: 'private',
+    sub_type: 'group',
+    temp_source: 0,
+    group_id: 90001,
+    user_id: 20002,
+    message_id: 503,
+    message: [{ type: 'text', data: { text: '临时私聊测试' } }],
+  });
+
   const msgs = events.filter((e) => e.type === 'message').map((e) => e.message);
-  assert.equal(msgs.length, 2);
+  assert.equal(msgs.length, 3);
   assert.equal(msgs[0].channel, 'qq-onebot');
   assert.equal(msgs[0].conversationId, 'group:90001');
   assert.equal(msgs[0].mentionsBot, true);
@@ -331,6 +360,10 @@ test('QqOneBotAdapter: 段数组/CQ码双解析、表情标记、群白名单、
   assert.equal(msgs[1].conversationId, 'private:20002');
   assert.equal(msgs[1].text, '帮我查一下&对比');
 
+  assert.equal(msgs[2].conversationKind, 'direct');
+  assert.equal(msgs[2].conversationId, 'private:20002');
+  assert.equal(msgs[2].text, '临时私聊测试');
+
   // 5) 发送群消息 + 审批文本降级
   const sendRes = await adapter.sendMessage({
     channel: 'qq-onebot',
@@ -340,6 +373,7 @@ test('QqOneBotAdapter: 段数组/CQ码双解析、表情标记、群白名单、
     mentionUserIds: ['20002'],
   });
   assert.equal(sendRes.ok, true);
+  assert.equal(sendRes.messageId, '9001');
   const lastSent = wsInstance.sent[wsInstance.sent.length - 1];
   assert.equal(lastSent.action, 'send_group_msg');
   assert.equal(lastSent.params.group_id, 90001);

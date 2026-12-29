@@ -71,6 +71,8 @@ export function createFileSandboxTools(sandbox: LocalFileSandbox): AgentTool[] {
     name: 'list_trash',
     description: '查看回收站中待还原或已处理的软删除文件列表。',
     riskLevel: 'L0_READ',
+    allowedRoles: ['owner'],
+    allowInGroup: false,
     parameters: {
       type: 'object',
       properties: {
@@ -78,8 +80,11 @@ export function createFileSandboxTools(sandbox: LocalFileSandbox): AgentTool[] {
         include_resolved: { type: 'boolean', description: '是否包含已还原/已清理记录' },
       },
     },
-    async execute(args) {
-      const items = await sandbox.listTrash(args.grant_id, { includeResolved: args.include_resolved });
+    async execute(args, ctx) {
+      const items = await sandbox.listTrash(args.grant_id, {
+        includeResolved: args.include_resolved,
+        origin: ctx.origin,
+      });
       return JSON.stringify({ ok: true, count: items.length, items });
     },
   };
@@ -88,6 +93,8 @@ export function createFileSandboxTools(sandbox: LocalFileSandbox): AgentTool[] {
     name: 'create_file',
     description: '在已授权可写目录中新建文件（若目标已存在则报错，自动生成可撤销快照）。',
     riskLevel: 'L1_WRITE_REVERSIBLE',
+    allowedRoles: ['owner'],
+    allowInGroup: false,
     parameters: {
       type: 'object',
       properties: {
@@ -113,6 +120,8 @@ export function createFileSandboxTools(sandbox: LocalFileSandbox): AgentTool[] {
     name: 'patch_file',
     description: '对已授权可写目录中的文件做精确局部替换（改前自动拍快照并输出 Diff）。',
     riskLevel: 'L1_WRITE_REVERSIBLE',
+    allowedRoles: ['owner'],
+    allowInGroup: false,
     parameters: {
       type: 'object',
       properties: {
@@ -140,6 +149,8 @@ export function createFileSandboxTools(sandbox: LocalFileSandbox): AgentTool[] {
     name: 'soft_delete',
     description: '将已授权目录内的文件软删除移入同分区回收站（须经审批，支持随时从回收站回滚）。',
     riskLevel: 'L2_WRITE_APPROVAL',
+    allowedRoles: ['owner'],
+    allowInGroup: false,
     parameters: {
       type: 'object',
       properties: {
@@ -169,6 +180,8 @@ export function createFileSandboxTools(sandbox: LocalFileSandbox): AgentTool[] {
     name: 'restore_from_trash',
     description: '将回收站中的文件回滚至原路径（须审批，支持 backup_existing / rename / abort 冲突策略）。',
     riskLevel: 'L2_WRITE_APPROVAL',
+    allowedRoles: ['owner'],
+    allowInGroup: false,
     parameters: {
       type: 'object',
       properties: {
@@ -200,6 +213,8 @@ export function createFileSandboxTools(sandbox: LocalFileSandbox): AgentTool[] {
     name: 'rollback_snapshot',
     description: '按快照 ID 撤销此前的文件新建/修改/软删除操作（须审批）。',
     riskLevel: 'L2_WRITE_APPROVAL',
+    allowedRoles: ['owner'],
+    allowInGroup: false,
     parameters: {
       type: 'object',
       properties: {
@@ -213,8 +228,8 @@ export function createFileSandboxTools(sandbox: LocalFileSandbox): AgentTool[] {
         summary: '将目标文件恢复至该快照记录前的状态',
       };
     },
-    async execute(args) {
-      const res = await sandbox.rollbackSnapshot(args.snapshot_id);
+    async execute(args, ctx) {
+      const res = await sandbox.rollbackSnapshot(args.snapshot_id, ctx.origin);
       return JSON.stringify(res);
     },
   };

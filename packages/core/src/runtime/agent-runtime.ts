@@ -282,7 +282,11 @@ export class PinoAgentRuntime {
     const maxRounds = Math.max(1, Math.min(12, input.maxRounds ?? this.defaultMaxRounds));
     const deadlineMs = Math.max(2000, input.deadlineMs ?? this.defaultDeadlineMs);
     const approvalTtlMs = Math.max(1000, input.approvalTtlMs ?? this.defaultApprovalTtlMs);
-    const toolMap = this.resolveToolMap(input.tools);
+    // 若调用方显式传入 tools（如 SocialCoordinator 按角色/意图筛选后的子集），
+    // startRun 只将筛选后的工具暴露给 LLM，避免 registry 中高危工具泄漏到模型 schema。
+    const toolMap = Array.isArray(input.tools)
+      ? new Map(input.tools.map((t) => [t.name, t]))
+      : new Map(this.registry);
     const toolList = [...toolMap.values()];
 
     this.store.createRun({
@@ -800,8 +804,29 @@ export class PinoAgentRuntime {
           continue;
         }
 
-        // 群聊硬禁止非只读写删工具
-        if (snapshot.origin === 'group' && tool.riskLevel !== 'L0_READ') {
+        // 1) 仅限外部 IM 群聊工具硬校验
+        if (tool.onlyGroup && (snapshot.origin !== 'group' || snapshot.channel === 'local-webui')) {
+          allTerminalAndSucceeded = false;
+          completedOutputs[call.id] = JSON.stringify({
+            ok: false,
+            error: '安全策略拦截：该群管理操作仅限在外部 IM 群聊中执行',
+          });
+          this.store.appendStep({
+            runId: snapshot.runId,
+            round: snapshot.round,
+            stepType: 'guard',
+            toolName: call.name,
+            resultSnippet: 'only-group-tool',
+            ok: false,
+            durationMs: 0,
+            error: 'only-group-tool',
+            createdAt: this.now(),
+          });
+          continue;
+        }
+
+        // 2) 群聊硬禁止非只读工具（显式 allowInGroup=true 的群管工具除外）
+        if (snapshot.origin === 'group' && tool.riskLevel !== 'L0_READ' && tool.allowInGroup !== true) {
           allTerminalAndSucceeded = false;
           completedOutputs[call.id] = JSON.stringify({
             ok: false,
@@ -816,6 +841,52 @@ export class PinoAgentRuntime {
             ok: false,
             durationMs: 0,
             error: 'group-write-blocked',
+            createdAt: this.now(),
+          });
+          continue;
+        }
+
+        // 3) 显式角色白名单校验（如本地文件写删仅限 owner，群管仅限 owner/admin）
+        if (tool.allowedRoles && !tool.allowedRoles.includes(snapshot.senderRole)) {
+          allTerminalAndSucceeded = false;
+          completedOutputs[call.id] = JSON.stringify({
+            ok: false,
+            error: '安全策略拦截：当前身份无权执行该操作（服务器本地文件修改仅限主人号，群主和管理员仅限只读或群管理操作）',
+          });
+          this.store.appendStep({
+            runId: snapshot.runId,
+            round: snapshot.round,
+            stepType: 'guard',
+            toolName: call.name,
+            resultSnippet: 'role-denied',
+            ok: false,
+            durationMs: 0,
+            error: 'role-denied',
+            createdAt: this.now(),
+          });
+          continue;
+        }
+
+        // 4) 非主人私聊硬禁止未显式授权的写入/删除或高危工具
+        if (
+          snapshot.origin === 'member-direct'
+          && tool.riskLevel !== 'L0_READ'
+          && !(tool.allowedRoles && tool.allowedRoles.includes(snapshot.senderRole))
+        ) {
+          allTerminalAndSucceeded = false;
+          completedOutputs[call.id] = JSON.stringify({
+            ok: false,
+            error: '安全策略拦截：非主人私聊禁止执行写入/删除或高危工具',
+          });
+          this.store.appendStep({
+            runId: snapshot.runId,
+            round: snapshot.round,
+            stepType: 'guard',
+            toolName: call.name,
+            resultSnippet: 'member-direct-write-blocked',
+            ok: false,
+            durationMs: 0,
+            error: 'member-direct-write-blocked',
             createdAt: this.now(),
           });
           continue;

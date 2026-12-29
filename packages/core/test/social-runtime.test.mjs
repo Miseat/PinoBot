@@ -285,10 +285,12 @@ test('SocialCoordinator: 终结型 send_message 拆句单轮收口 + Ack-first �
     },
   });
 
+  const sleepCalls = [];
   coordinator = new SocialCoordinator({
     store,
     runtime,
     adapters: [adapter],
+    sleepFn: async (ms) => { sleepCalls.push(ms); },
   });
 
   const outcome = await coordinator.ingest({
@@ -309,6 +311,7 @@ test('SocialCoordinator: 终结型 send_message 拆句单轮收口 + Ack-first �
   assert.equal(sentMessages.length, 2);
   assert.equal(sentMessages[0].text, '收到啦');
   assert.equal(sentMessages[1].text, '这就帮你看下');
+  assert.deepEqual(sleepCalls, [650]);
 
   // 验证 MemoryLearner 检索
   const learner = new MemoryLearner({ store });
@@ -602,4 +605,382 @@ test('v0.6.0 通用社交能力: 群管控/表情包/主动私发仅对外部 IM
     store.close();
     await fs.rm(memeDir, { recursive: true, force: true });
   }
+});
+
+test('角色权限红线: 非主人私聊/群聊禁改本地文件，群主/管理员群聊可用群管工具，私聊提示词明确非群聊', async () => {
+  const store = new PinoSqliteStore(':memory:');
+  const modOps = [];
+  const adapter = {
+    channel: 'qq-onebot',
+    capabilities: { supportsQuote: true, supportsMention: true, supportsReaction: false, supportsInteractiveCard: false, supportsFileUpload: false, supportsStreamingEdit: false, supportsModeration: true, supportsImageSend: true, maxTextLength: 4500 },
+    async start() {},
+    async stop() {},
+    async sendMessage(req) { return { ok: true, messageId: `m_${req.text.length}` }; },
+    async deleteMessage(cid, mid) { modOps.push({ op: 'delete', cid, mid }); return { ok: true }; },
+    async muteMember(cid, uid, dur) { modOps.push({ op: 'mute', cid, uid, dur }); return { ok: true }; },
+    async kickMember(cid, uid) { modOps.push({ op: 'kick', cid, uid }); return { ok: true }; },
+    async sendApprovalCard() { return { ok: true }; },
+    async updateApprovalCard() {},
+  };
+
+  let writeCalled = 0;
+  const fakeWriteTool = {
+    name: 'patch_file',
+    description: '修改文件',
+    parameters: { type: 'object', properties: { path: { type: 'string' } } },
+    riskLevel: 'L1_WRITE_REVERSIBLE',
+    allowedRoles: ['owner'],
+    allowInGroup: false,
+    async execute() { writeCalled += 1; return JSON.stringify({ ok: true }); },
+  };
+  const fakeReadTool = {
+    name: 'read_file',
+    description: '读取文件',
+    parameters: { type: 'object', properties: { path: { type: 'string' } } },
+    riskLevel: 'L0_READ',
+    async execute() { return JSON.stringify({ ok: true, content: 'readonly' }); },
+  };
+
+  const capturedCalls = [];
+  const runtime = new PinoAgentRuntime({
+    store,
+    tools: [fakeWriteTool, fakeReadTool],
+    llm: async (req) => {
+      capturedCalls.push({
+        user: req.user || req.messages?.[0]?.content || '',
+        toolNames: (req.tools || []).map((t) => t.function.name),
+      });
+      // 若模型看到 group_mute_member 则调用禁言
+      if ((req.tools || []).some((t) => t.function.name === 'group_mute_member') && capturedCalls.length === 3) {
+        return {
+          ok: true,
+          toolCalls: [{ id: 'tc_mute', name: 'group_mute_member', arguments: JSON.stringify({ user_id: 'bad_999', duration_minutes: 10 }) }],
+        };
+      }
+      return { ok: true, text: 'ok' };
+    },
+  });
+
+  const coordinator = new SocialCoordinator({
+    store,
+    runtime,
+    adapters: [adapter],
+    getTools: () => [fakeWriteTool, fakeReadTool],
+  });
+
+  // 1) 群管理员在私聊要求修改本地文件：origin 必须是 member-direct，禁止挂载 patch_file，但可挂载 read_file；且提示词明确非群聊
+  const adminDirect = await coordinator.ingest({
+    channel: 'qq-onebot',
+    conversationId: 'private:admin1',
+    conversationKind: 'direct',
+    messageId: 'dm_1',
+    sender: { id: 'admin1', displayName: '管理员A', role: 'admin' },
+    text: '帮我读取并修改本地文件 config.yml',
+    attachments: [],
+    mentionsBot: true,
+    mentionedUserIds: [],
+    timestamp: Date.now(),
+  });
+  assert.equal(adminDirect.status, 'completed');
+  assert.equal(store.getRun(adminDirect.runId).origin, 'member-direct');
+  assert.ok(!capturedCalls[0].toolNames.includes('patch_file'));
+  assert.ok(capturedCalls[0].toolNames.includes('read_file'));
+  assert.ok(capturedCalls[0].user.includes('一对一私聊（非群聊'));
+
+  // 2) 主人号在群聊要求修改本地文件：群聊硬禁写，不挂载 patch_file
+  await coordinator.ingest({
+    channel: 'qq-onebot',
+    conversationId: 'group:10086',
+    conversationKind: 'group',
+    messageId: 'g_owner_write',
+    sender: { id: 'owner1', displayName: '主人', role: 'owner' },
+    text: '帮我修改文件 config.yml',
+    attachments: [],
+    mentionsBot: true,
+    mentionedUserIds: ['bot'],
+    timestamp: Date.now(),
+  });
+  assert.ok(!capturedCalls[1].toolNames.includes('patch_file'));
+
+  // 3) 群管理员在群聊要求禁言：应挂载并成功执行 group_mute_member
+  const adminMute = await coordinator.ingest({
+    channel: 'qq-onebot',
+    conversationId: 'group:10086',
+    conversationKind: 'group',
+    messageId: 'g_admin_mute',
+    sender: { id: 'admin1', displayName: '管理员A', role: 'admin' },
+    text: '把 bad_999 禁言 10 分钟',
+    attachments: [],
+    mentionsBot: true,
+    mentionedUserIds: ['bot'],
+    timestamp: Date.now(),
+  });
+  assert.ok(capturedCalls[2].toolNames.includes('group_mute_member'));
+  assert.equal(modOps.length, 1);
+  assert.equal(modOps[0].op, 'mute');
+  assert.equal(modOps[0].uid, 'bad_999');
+  assert.equal(modOps[0].dur, 600);
+  assert.equal(adminMute.status, 'completed');
+
+  // 4) 普通群员在群聊要求禁言：不挂载群管工具
+  await coordinator.ingest({
+    channel: 'qq-onebot',
+    conversationId: 'group:10086',
+    conversationKind: 'group',
+    messageId: 'g_member_mute',
+    sender: { id: 'u_normal', displayName: '路人', role: 'member' },
+    text: '把 bad_999 禁言 10 分钟',
+    attachments: [],
+    mentionsBot: true,
+    mentionedUserIds: ['bot'],
+    timestamp: Date.now(),
+  });
+  assert.ok(!capturedCalls[capturedCalls.length - 1].toolNames.includes('group_mute_member'));
+
+  // 5) 直接向 PinoAgentRuntime 强注工具调用验证二次防御（防绕过挂载层）
+  let stepGuard = 0;
+  const directRuntime = new PinoAgentRuntime({
+    store,
+    tools: [fakeWriteTool],
+    llm: async () => {
+      stepGuard += 1;
+      if (stepGuard === 1) {
+        return { ok: true, toolCalls: [{ id: 'tc_hack', name: 'patch_file', arguments: JSON.stringify({ path: 'a.txt' }) }] };
+      }
+      return { ok: true, text: '被拦截了' };
+    },
+  });
+  const hackRes = await directRuntime.startRun({
+    origin: 'member-direct',
+    channel: 'qq-onebot',
+    conversationId: 'private:admin1',
+    sender: { id: 'admin1', displayName: '管理员A', role: 'admin' },
+    system: 'test',
+    user: '改文件',
+    tools: [fakeWriteTool],
+  });
+  assert.equal(writeCalled, 0);
+  assert.ok(store.listSteps(hackRes.runId).some((s) => s.stepType === 'guard' && s.error === 'role-denied'));
+
+  // 6) 主人号在群聊直接调用 patch_file 也必须被 group-write-blocked 拦截
+  let stepOwnerGroup = 0;
+  const ownerGroupRuntime = new PinoAgentRuntime({
+    store,
+    tools: [fakeWriteTool],
+    llm: async () => {
+      stepOwnerGroup += 1;
+      if (stepOwnerGroup === 1) {
+        return { ok: true, toolCalls: [{ id: 'tc_og', name: 'patch_file', arguments: JSON.stringify({ path: 'a.txt' }) }] };
+      }
+      return { ok: true, text: '群聊禁止改文件' };
+    },
+  });
+  const ogRes = await ownerGroupRuntime.startRun({
+    origin: 'group',
+    channel: 'qq-onebot',
+    conversationId: 'group:10086',
+    sender: { id: 'owner1', displayName: '主人', role: 'owner' },
+    system: 'test',
+    user: '改文件',
+    tools: [fakeWriteTool],
+  });
+  assert.equal(writeCalled, 0);
+  assert.ok(store.listSteps(ogRes.runId).some((s) => s.stepType === 'guard' && s.error === 'group-write-blocked'));
+
+  // 7) 群管理员不能禁言已知主人号
+  const modTools = (await import('../dist/index.js')).createGroupModerationTools({
+    store,
+    adapter,
+    ownerIds: new Set(['owner1']),
+    knownAdminIds: new Set(['admin1', 'admin2']),
+  });
+  const muteTool = modTools.find((t) => t.name === 'group_mute_member');
+  const protectOwnerRes = JSON.parse(await muteTool.execute({ user_id: 'owner1', duration_minutes: 10 }, {
+    runId: 'r_p1',
+    origin: 'group',
+    channel: 'qq-onebot',
+    conversationId: 'group:10086',
+    senderId: 'admin1',
+    senderRole: 'admin',
+    taintedByUntrustedInput: false,
+    signal: new AbortController().signal,
+    traceId: 't_p1',
+  }));
+  assert.equal(protectOwnerRes.ok, false);
+  assert.match(protectOwnerRes.error, /主人号/);
+
+  coordinator.dispose();
+  store.close();
+});
+
+test('@后智能追问跟随: 同人延续话题可续聊，模型输出<pass/>自动退订，@他人/引用他人0成本硬剪枝，主动旁听支持<pass/>与冷却', async () => {
+  const clock = createFakeClock();
+  const store = new PinoSqliteStore(':memory:');
+  const sent = [];
+  const adapter = {
+    channel: 'qq-onebot',
+    capabilities: { supportsQuote: true, supportsMention: true, supportsReaction: false, supportsInteractiveCard: false, supportsFileUpload: false, supportsStreamingEdit: false, supportsModeration: true, supportsImageSend: true, maxTextLength: 4500 },
+    async start() {},
+    async stop() {},
+    async sendMessage(req) {
+      const id = `bot_msg_${sent.length + 1}`;
+      sent.push({ ...req, id });
+      return { ok: true, messageId: id };
+    },
+    async sendApprovalCard() { return { ok: true }; },
+    async updateApprovalCard() {},
+  };
+
+  const llmCalls = [];
+  let nextReply = '你好呀，我在呢！';
+  const runtime = new PinoAgentRuntime({
+    store,
+    now: clock.now,
+    llm: async (req) => {
+      llmCalls.push({
+        system: req.system,
+        user: req.user || req.messages?.[0]?.content || '',
+      });
+      return { ok: true, text: nextReply };
+    },
+  });
+
+  const coordinator = new SocialCoordinator({
+    store,
+    runtime,
+    adapters: [adapter],
+    proactiveInGroup: true,
+    followupWindowMs: 120_000,
+    followupMaxTurns: 3,
+    followupBurstWaitMs: 0,
+    proactiveCooldownMs: 30_000,
+    now: clock.now,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+  });
+
+  const baseMsg = (overrides) => ({
+    channel: 'qq-onebot',
+    conversationId: 'group:888',
+    conversationKind: 'group',
+    messageId: `in_${Math.random().toString(36).slice(2, 8)}`,
+    sender: { id: 'u1', displayName: '群友A', role: 'member' },
+    text: '',
+    attachments: [],
+    mentionsBot: false,
+    mentionedUserIds: [],
+    timestamp: clock.now(),
+    ...overrides,
+  });
+
+  // 1) @机器人触发并自动建立追问窗口
+  await coordinator.ingest(baseMsg({ text: '今晚吃什么比较靠谱', mentionsBot: true }));
+  assert.equal(coordinator.hasFollowup('qq-onebot', 'group:888'), true);
+  assert.equal(sent.length, 1);
+  const sysPrefix1 = llmCalls[0].system;
+
+  // 2) 同人不 @ 继续追问：包含【追问跟随判定】且 System 静态前缀 100% 不变
+  nextReply = '要不吃热干面或者麻辣烫？';
+  await coordinator.ingest(baseMsg({ text: '有没有清淡一点的推荐' }));
+  assert.equal(llmCalls.length, 2);
+  assert.ok(llmCalls[1].user.includes('【追问跟随判定】'));
+  assert.equal(llmCalls[1].system, sysPrefix1);
+  assert.equal(sent.length, 2);
+  assert.equal(coordinator.hasFollowup('qq-onebot', 'group:888'), true);
+
+  // 3) 同人换了话题，模型输出 <pass/> -> 不发消息且立即退订跟随
+  nextReply = '<pass/>';
+  await coordinator.ingest(baseMsg({ text: '明天早上我要去体检抽血' }));
+  assert.equal(llmCalls.length, 3);
+  assert.equal(sent.length, 2); // 未发送任何消息
+  assert.equal(coordinator.hasFollowup('qq-onebot', 'group:888'), false);
+
+  // 4) 已退订后同人再说话（非问句）不再触发 LLM
+  await coordinator.ingest(baseMsg({ text: '早点睡觉养精蓄锐' }));
+  assert.equal(llmCalls.length, 3);
+
+  // 5) 重新 @ 开启跟随后，同人 @其他人 -> 0 Token 硬剪枝并退订
+  nextReply = '收到，你说';
+  await coordinator.ingest(baseMsg({ text: '帮我看一下', mentionsBot: true }));
+  assert.equal(coordinator.hasFollowup('qq-onebot', 'group:888'), true);
+  const callsBeforeAtOther = llmCalls.length;
+  await coordinator.ingest(baseMsg({ text: '@小红 明天一起走吗', mentionedUserIds: ['u2'] }));
+  assert.equal(llmCalls.length, callsBeforeAtOther);
+  assert.equal(coordinator.hasFollowup('qq-onebot', 'group:888'), false);
+
+  // 6) 重新 @ 开启跟随后，同人引用别人消息 -> 0 Token 硬剪枝并退订
+  nextReply = '好嘞';
+  await coordinator.ingest(baseMsg({ text: '在吗', mentionsBot: true }));
+  assert.equal(coordinator.hasFollowup('qq-onebot', 'group:888'), true);
+  const callsBeforeQuoteOther = llmCalls.length;
+  await coordinator.ingest(baseMsg({ text: '确实是这样', quote: { messageId: 'other_user_msg_99' } }));
+  assert.equal(llmCalls.length, callsBeforeQuoteOther);
+  assert.equal(coordinator.hasFollowup('qq-onebot', 'group:888'), false);
+
+  // 7) 直接引用机器人自己刚发的 messageId -> 识别为 quotesBot 直接触发并续期跟随
+  const lastBotMsgId = sent[sent.length - 1].id;
+  nextReply = '对，就是这个意思';
+  await coordinator.ingest(baseMsg({ text: '你刚才说的啥意思', quote: { messageId: lastBotMsgId } }));
+  assert.equal(llmCalls.length, callsBeforeQuoteOther + 1);
+  assert.equal(coordinator.hasFollowup('qq-onebot', 'group:888'), true);
+
+  // 8) 验证追问窗口短静默攒批（2s 合并连发两句只调 1 次 LLM）
+  coordinator.dispose();
+  store.close();
+
+  const store2 = new PinoSqliteStore(':memory:');
+  const burstCalls = [];
+  let burstReply = '在呢';
+  const runtime2 = new PinoAgentRuntime({
+    store: store2,
+    now: clock.now,
+    llm: async (req) => {
+      burstCalls.push(req.user || req.messages?.[0]?.content || '');
+      return { ok: true, text: burstReply };
+    },
+  });
+  const coordinator2 = new SocialCoordinator({
+    store: store2,
+    runtime: runtime2,
+    adapters: [adapter],
+    followupBurstWaitMs: 2000,
+    proactiveCooldownMs: 30_000,
+    proactiveInGroup: true,
+    now: clock.now,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+  });
+
+  await coordinator2.ingest(baseMsg({ conversationId: 'group:999', text: '在吗', mentionsBot: true }));
+  assert.equal(burstCalls.length, 1);
+  burstReply = '合并判定回复';
+  await coordinator2.ingest(baseMsg({ conversationId: 'group:999', text: '我想问下部署' }));
+  clock.advance(500);
+  await coordinator2.ingest(baseMsg({ conversationId: 'group:999', text: '端口是不是5140' }));
+  assert.equal(burstCalls.length, 1); // 仍在 2s 短攒批中
+  clock.advance(2500);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(burstCalls.length, 2); // 连发两句合并只调 1 次 LLM
+  assert.ok(burstCalls[1].includes('【追问跟随判定】'));
+  assert.ok(burstCalls[1].includes('端口是不是5140'));
+
+  // 9) 验证主动旁听 <pass/> 与冷却
+  burstReply = '<pass/>';
+  const sentBeforeProactive = sent.length;
+  await coordinator2.ingest(baseMsg({ conversationId: 'group:777', text: '你们觉得今晚怎么选？' }));
+  clock.advance(6000);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sent.length, sentBeforeProactive);
+  const callsAfterPass = burstCalls.length;
+  assert.ok(burstCalls[burstCalls.length - 1].includes('【旁听接话判定】'));
+  // 冷却期内不再触发主动旁听
+  await coordinator2.ingest(baseMsg({ conversationId: 'group:777', text: '为啥没人说话？' }));
+  clock.advance(6000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(burstCalls.length, callsAfterPass);
+
+  coordinator2.dispose();
+  store2.close();
 });

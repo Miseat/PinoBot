@@ -30,6 +30,8 @@ export interface QqOneBotAdapterConfig {
   groupWhitelist?: string[];
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
+  /** 等待 OneBot echo 回执的超时时间（毫秒，默认 2500；设为 0 则发完即返） */
+  actionAckTimeoutMs?: number;
   wsFactory?: WebSocketFactory;
   now?: () => number;
 }
@@ -110,6 +112,8 @@ export class QqOneBotAdapter implements ChannelAdapter {
   private readonly now: () => number;
   private readonly ownerSet: Set<string>;
   private readonly groupWhitelistSet: Set<string>;
+  private readonly actionAckTimeoutMs: number;
+  private readonly pendingEchos = new Map<string, { resolve: (payload: any) => void; timer: ReturnType<typeof setTimeout> }>();
 
   private ws: WebSocketLike | null = null;
   private onEvent: ((event: CanonicalEvent) => void) | null = null;
@@ -132,6 +136,7 @@ export class QqOneBotAdapter implements ChannelAdapter {
     this.now = config.now || (() => Date.now());
     this.ownerSet = new Set((config.ownerUserIds || []).map((s) => String(s).trim()).filter(Boolean));
     this.groupWhitelistSet = new Set((config.groupWhitelist || []).map((s) => String(s).trim()).filter(Boolean));
+    this.actionAckTimeoutMs = Math.max(0, config.actionAckTimeoutMs ?? 2500);
     this.selfId = String(config.selfId || '').trim();
   }
 
@@ -197,6 +202,7 @@ export class QqOneBotAdapter implements ChannelAdapter {
     });
     ws.addEventListener('close', () => {
       if (this.ws === ws) this.ws = null;
+      this.clearPendingEchos('ws-closed');
       if (this.stopped) {
         this.status = 'disconnected';
         this.onEvent?.({ type: 'lifecycle', channel: 'qq-onebot', status: 'disconnected' });
@@ -226,9 +232,20 @@ export class QqOneBotAdapter implements ChannelAdapter {
       return;
     }
     if (!payload || typeof payload !== 'object') return;
-    // 忽略心跳与生命周期 meta_event，以及 action echo 响应
-    if (payload.post_type === 'meta_event' || (payload.echo && !payload.post_type)) {
+    // 忽略心跳与生命周期 meta_event，以及分发 action echo 响应
+    if (payload.post_type === 'meta_event') {
       if (payload.self_id && !this.selfId) this.selfId = String(payload.self_id);
+      return;
+    }
+    if (payload.echo && !payload.post_type) {
+      if (payload.self_id && !this.selfId) this.selfId = String(payload.self_id);
+      const echoKey = String(payload.echo);
+      const pending = this.pendingEchos.get(echoKey);
+      if (pending) {
+        this.pendingEchos.delete(echoKey);
+        clearTimeout(pending.timer);
+        pending.resolve(payload);
+      }
       return;
     }
     if (payload.post_type !== 'message') return;
@@ -241,7 +258,13 @@ export class QqOneBotAdapter implements ChannelAdapter {
     if (!senderId) return;
     if (activeSelfId && senderId === activeSelfId) return;
 
-    const isGroup = payload.message_type === 'group';
+    const msgType = String(payload.message_type || '').trim().toLowerCase();
+    const subType = String(payload.sub_type || '').trim().toLowerCase();
+    const isPrivate = msgType === 'private'
+      || subType === 'friend'
+      || payload.temp_source != null
+      || (msgType !== 'group' && subType === 'group');
+    const isGroup = !isPrivate && msgType === 'group';
     const groupId = payload.group_id != null ? String(payload.group_id).trim() : '';
     if (isGroup) {
       if (!groupId) return;
@@ -389,9 +412,42 @@ export class QqOneBotAdapter implements ChannelAdapter {
 
     try {
       this.ws.send(JSON.stringify({ action, params, echo }));
+      if (this.actionAckTimeoutMs > 0) {
+        const ack = await this.waitForEcho(echo, this.actionAckTimeoutMs);
+        if (ack) {
+          if (ack.status === 'failed' || (typeof ack.retcode === 'number' && ack.retcode !== 0)) {
+            return {
+              ok: false,
+              error: String(ack.message || ack.wording || 'onebot-send-failed'),
+            };
+          }
+          const realId = ack.data?.message_id != null ? String(ack.data.message_id) : echo;
+          return { ok: true, messageId: realId };
+        }
+      }
       return { ok: true, messageId: echo };
     } catch (err: any) {
       return { ok: false, error: String(err?.message || err) };
+    }
+  }
+
+  private waitForEcho(echo: string, timeoutMs: number): Promise<any | null> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingEchos.delete(echo)) {
+          resolve(null);
+        }
+      }, timeoutMs);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      this.pendingEchos.set(echo, { resolve, timer });
+    });
+  }
+
+  private clearPendingEchos(_reason?: string): void {
+    for (const [key, entry] of this.pendingEchos.entries()) {
+      this.pendingEchos.delete(key);
+      clearTimeout(entry.timer);
+      entry.resolve(null);
     }
   }
 
@@ -465,6 +521,7 @@ export class QqOneBotAdapter implements ChannelAdapter {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.clearPendingEchos('stopped');
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

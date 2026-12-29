@@ -177,10 +177,19 @@ export class LocalFileSandbox {
 
     if (origin === 'group') {
       if (mode !== 'read') {
-        throw new Error('安全策略拦截：群聊来源硬禁止写入或删除文件');
+        throw new Error('安全策略拦截：群聊来源硬禁止写入或删除文件（仅主人私聊或本机控制台允许修改）');
       }
       if (!matched.allowReadInGroup) {
         throw new Error(`安全策略拦截：授权目录「${matched.label}」未开放群聊只读`);
+      }
+    }
+
+    if (origin === 'member-direct') {
+      if (mode !== 'read') {
+        throw new Error('安全策略拦截：仅主人私聊或本机控制台允许写入或删除本地文件（当前来源仅限只读）');
+      }
+      if (!matched.allowReadInGroup) {
+        throw new Error(`安全策略拦截：授权目录「${matched.label}」未开放群聊/非主人只读`);
       }
     }
 
@@ -509,7 +518,10 @@ export class LocalFileSandbox {
     });
   }
 
-  async listTrash(grantId?: string, opts?: { includeResolved?: boolean; limit?: number }): Promise<TrashItem[]> {
+  async listTrash(grantId?: string, opts?: { includeResolved?: boolean; limit?: number; origin?: ToolOrigin }): Promise<TrashItem[]> {
+    if (opts?.origin === 'group' || opts?.origin === 'member-direct') {
+      throw new Error('安全策略拦截：仅主人可查看回收站');
+    }
     return this.store.listTrashItems(grantId, opts);
   }
 
@@ -530,8 +542,8 @@ export class LocalFileSandbox {
     existingBackupSnapshotId?: string;
     error?: string;
   }> {
-    if (origin === 'group') {
-      return { ok: false, restoredPath: '', error: '安全策略拦截：群聊来源禁止执行回收站回滚' };
+    if (origin === 'group' || origin === 'member-direct') {
+      return { ok: false, restoredPath: '', error: '安全策略拦截：仅主人允许执行回收站回滚' };
     }
     const item = this.store.getTrashItem(trashId);
     if (!item) return { ok: false, restoredPath: '', error: `未找到回收站记录：${trashId}` };
@@ -623,8 +635,8 @@ export class LocalFileSandbox {
   }
 
   async purgeTrash(trashId: string, origin: ToolOrigin): Promise<{ ok: boolean; error?: string }> {
-    if (origin === 'group') {
-      return { ok: false, error: '安全策略拦截：群聊来源禁止彻底清理回收站' };
+    if (origin === 'group' || origin === 'member-direct') {
+      return { ok: false, error: '安全策略拦截：仅主人允许彻底清理回收站' };
     }
     const item = this.store.getTrashItem(trashId);
     if (!item) return { ok: false, error: `未找到回收站记录：${trashId}` };
@@ -641,7 +653,10 @@ export class LocalFileSandbox {
     });
   }
 
-  async rollbackSnapshot(snapshotId: string): Promise<{ ok: boolean; restoredPath: string; error?: string }> {
+  async rollbackSnapshot(snapshotId: string, origin?: ToolOrigin): Promise<{ ok: boolean; restoredPath: string; error?: string }> {
+    if (origin === 'group' || origin === 'member-direct') {
+      return { ok: false, restoredPath: '', error: '安全策略拦截：仅主人允许执行快照回滚' };
+    }
     const snap = this.store.getSnapshot(snapshotId);
     if (!snap) return { ok: false, restoredPath: '', error: `未找到快照：${snapshotId}` };
 

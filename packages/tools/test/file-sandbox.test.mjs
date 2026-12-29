@@ -103,11 +103,11 @@ test('FileSandbox: 拦截软链接/Junction 指向授权目录外逃逸', async 
   }
 });
 
-test('FileSandbox: 群聊硬禁止写删与未开放群只读', async () => {
+test('FileSandbox: 群聊硬禁止写删与未开放群只读，非主人私聊同样只读禁写', async () => {
   const env = await setupSandbox();
   try {
     const target = path.join(env.workDir, 'hello.txt');
-    await env.sandbox.createFile(target, 'hi', 'owner-direct');
+    const created = await env.sandbox.createFile(target, 'hi', 'owner-direct');
 
     await assert.rejects(
       () => env.sandbox.readFile(target, 'group'),
@@ -120,6 +120,41 @@ test('FileSandbox: 群聊硬禁止写删与未开放群只读', async () => {
     await assert.rejects(
       () => env.sandbox.softDelete(target, 'group'),
       /群聊来源硬禁止/,
+    );
+    // 非主人私聊（member-direct）严禁写/删/看回收站/回滚快照
+    await assert.rejects(
+      () => env.sandbox.createFile(path.join(env.workDir, 'm.txt'), 'nope', 'member-direct'),
+      /仅主人私聊或本机控制台/,
+    );
+    await assert.rejects(
+      () => env.sandbox.patchFile(target, 'hi', 'hacked', 'member-direct'),
+      /仅主人私聊或本机控制台/,
+    );
+    await assert.rejects(
+      () => env.sandbox.softDelete(target, 'member-direct'),
+      /仅主人私聊或本机控制台/,
+    );
+    await assert.rejects(
+      () => env.sandbox.listTrash(undefined, { origin: 'member-direct' }),
+      /仅主人/,
+    );
+    assert.equal((await env.sandbox.restoreFromTrash('trash_fake', 'member-direct')).ok, false);
+    assert.equal((await env.sandbox.purgeTrash('trash_fake', 'member-direct')).ok, false);
+    assert.equal((await env.sandbox.rollbackSnapshot(created.snapshot.snapshotId, 'member-direct')).ok, false);
+
+    // 若目录开放群聊/非主人只读，则 member-direct 可以只读
+    await env.sandbox.addGrant({
+      label: 'public-ro',
+      dirPath: env.workDir,
+      access: 'read-write',
+      allowInOwnerDirect: true,
+      allowReadInGroup: true,
+    });
+    const readRes = await env.sandbox.readFile(target, 'member-direct');
+    assert.equal(readRes.content, 'hi');
+    await assert.rejects(
+      () => env.sandbox.patchFile(target, 'hi', 'nope', 'member-direct'),
+      /仅主人私聊或本机控制台/,
     );
   } finally {
     await env.cleanup();

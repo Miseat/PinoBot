@@ -351,7 +351,7 @@ export class DingTalkStreamAdapter implements ChannelAdapter {
     const cached = this.sessionCache.get(conversationId);
     const token = await this.getAccessToken();
     const robotCode = this.cfg.robotCode || this.cfg.clientId;
-    const isGroup = cached ? cached.conversationKind === 'group' : conversationId.startsWith('cid');
+    const isGroup = cached ? cached.conversationKind === 'group' : conversationId.startsWith('group:');
     const endpoint = isGroup
       ? `${this.cfg.apiBaseUrl}/v1.0/robot/groupMessages/send`
       : `${this.cfg.apiBaseUrl}/v1.0/robot/oToMessages/batchSend`;
@@ -441,7 +441,7 @@ export class DingTalkStreamAdapter implements ChannelAdapter {
       try {
         const token = await this.getAccessToken();
         const cached = this.sessionCache.get(conversationId);
-        const isGroup = cached ? cached.conversationKind === 'group' : conversationId.startsWith('cid');
+        const isGroup = cached ? cached.conversationKind === 'group' : conversationId.startsWith('group:');
         const res = await this.fetchFn(`${this.cfg.apiBaseUrl}/v1.0/card/instances/createAndDeliver`, {
           method: 'POST',
           headers: {

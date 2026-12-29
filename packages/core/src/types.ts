@@ -326,7 +326,7 @@ export type ToolRiskLevel =
   | 'L2_WRITE_APPROVAL'
   | 'L3_RESTRICTED';
 
-export type ToolOrigin = 'local-webui' | 'owner-direct' | 'group' | 'scheduler' | 'builder';
+export type ToolOrigin = 'local-webui' | 'owner-direct' | 'member-direct' | 'group' | 'scheduler' | 'builder';
 
 export interface ToolExecutionContext {
   runId: string;
@@ -357,6 +357,12 @@ export interface AgentTool<TArgs = Record<string, any>> {
   terminal?: boolean;
   /** 若为 true，执行后将本轮 Run 标记为 tainted，后续 L1 写操作自动提级为 L2 审批 */
   untrustedSource?: boolean;
+  /** 允许调用该工具的角色列表；不填时沿用默认风险等级策略 */
+  allowedRoles?: Array<CanonicalSender['role']>;
+  /** 非 L0_READ 工具是否允许在群聊中执行（默认 false；群管工具显式设为 true） */
+  allowInGroup?: boolean;
+  /** 若为 true，仅允许在外部 IM 群聊中挂载与执行（硬排除 local-webui 与私聊） */
+  onlyGroup?: boolean;
   requiresApproval?(args: TArgs, ctx: ToolExecutionContext): boolean;
   describeAction?(args: TArgs, ctx: ToolExecutionContext): ToolActionDescription;
   execute(args: TArgs, ctx: ToolExecutionContext): Promise<string>;

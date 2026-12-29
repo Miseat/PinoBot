@@ -1,6 +1,6 @@
 {
   "name": "@pinobot/plugin-host",
-  "version": "0.3.0",
+  "version": "0.1.0",
   "description": "PinoBot 插件隔离宿主：worker_threads 独立线程执行、RPC 权限网关、看门狗强杀死循环、零泄漏热重载、对话工坊与静态市场客户端",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

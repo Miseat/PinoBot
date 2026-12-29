@@ -1,8 +1,8 @@
 {
   "name": "pinobot-monorepo",
   "private": true,
-  "version": "0.4.0",
-  "description": "PinoBot — 跨平台拟人化 AI Agent（pnpm Monorepo）",
+  "version": "0.1.0",
+  "description": "PinoBot — 一个拟人聊天与智能群管 Agent",
   "engines": {
     "node": ">=22.5.0"
   },
@@ -12,7 +12,8 @@
     "clean": "node -e \"const fs=require('node:fs');for(const p of ['packages/core/dist','packages/tools/dist','packages/adapters/dist','packages/plugin-host/dist','packages/webui/dist','apps/server/dist','apps/desktop/dist'])fs.rmSync(p,{recursive:true,force:true})\"",
     "test": "node --no-warnings --test \"packages/core/test/*.test.mjs\" \"packages/tools/test/*.test.mjs\" \"packages/adapters/test/*.test.mjs\" \"packages/plugin-host/test/*.test.mjs\" \"packages/webui/test/*.test.mjs\" \"apps/desktop/test/*.test.mjs\"",
     "eval": "node --no-warnings ops/run-eval.mjs",
-    "backup": "node --no-warnings ops/backup-sqlite.mjs"
+    "backup": "node --no-warnings ops/backup-sqlite.mjs",
+    "pack:runtime": "node --no-warnings ops/build-release-bundle.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

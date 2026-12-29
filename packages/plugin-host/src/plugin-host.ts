@@ -606,6 +606,7 @@ export class PluginHost {
   getAgentTools(): AgentTool[] {
     const tools: AgentTool[] = [];
     for (const handle of this.actives.values()) {
+      const hasWorkspaceWrite = handle.manifest.permissions.includes('workspace.write');
       for (const meta of handle.tools) {
         tools.push({
           name: meta.name,
@@ -614,6 +615,7 @@ export class PluginHost {
           riskLevel: meta.riskLevel,
           terminal: meta.terminal,
           untrustedSource: meta.untrustedSource,
+          ...(hasWorkspaceWrite ? { allowedRoles: ['owner'] as const, allowInGroup: false } : {}),
           timeoutMs: this.callTimeoutMs + 500,
           execute: (args) => this.invokeTool(handle.pluginId, meta.name, args),
         });

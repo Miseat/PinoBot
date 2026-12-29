@@ -537,7 +537,15 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
           return;
         }
         const originRaw = String(body?.origin || 'local-webui');
-        const origin: ToolOrigin = originRaw === 'owner-direct' || originRaw === 'group' ? originRaw : 'local-webui';
+        const origin: ToolOrigin =
+          originRaw === 'owner-direct' || originRaw === 'member-direct' || originRaw === 'group'
+            ? originRaw
+            : 'local-webui';
+        const roleRaw = String(body?.role || '');
+        const senderRole: 'owner' | 'admin' | 'member' =
+          roleRaw === 'owner' || roleRaw === 'admin' || roleRaw === 'member'
+            ? roleRaw
+            : (origin === 'group' || origin === 'member-direct' ? 'member' : 'owner');
         const rawChannel = String(body?.channel || '');
         const channel: ChannelType =
           rawChannel === 'dingtalk' || rawChannel === 'feishu' || rawChannel === 'qq-onebot' || rawChannel === 'local-webui'
@@ -550,9 +558,9 @@ export function createWebUiServer(options: WebUiServerOptions): http.Server {
           channel,
           conversationId: String(body?.conversationId || `webui_${channel}_${origin}`),
           sender: {
-            id: origin === 'group' ? 'group_member' : 'owner_local',
-            displayName: origin === 'group' ? '群友(模拟)' : '主人',
-            role: origin === 'group' ? 'member' : 'owner',
+            id: origin === 'group' ? 'group_member' : (origin === 'member-direct' ? 'member_direct' : 'owner_local'),
+            displayName: origin === 'group' ? '群友(模拟)' : (origin === 'member-direct' ? '非主人私聊(模拟)' : '主人'),
+            role: senderRole,
           },
           system: cfg.systemPrompt,
           user: text,
